@@ -15,8 +15,16 @@ use crate::{Backend, Child, Error, Result};
 /// counted once, under the first of its paths that gets listed.
 #[derive(Debug, Default)]
 pub struct LocalBackend {
-    /// `(device, inode)` of every file with several hard links counted so far.
-    seen_inodes: Mutex<HashSet<(u64, u64)>>,
+    /// Every file with several hard links counted so far.
+    seen_files: Mutex<HashSet<FileId>>,
+}
+
+/// Uniquely identifies a file on the local machine, shared by all of its
+/// hard links.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct FileId {
+    device: u64,
+    inode: u64,
 }
 
 impl LocalBackend {
@@ -46,13 +54,11 @@ impl Backend for LocalBackend {
                 });
             } else if file_type.is_file() {
                 let metadata = entry.metadata().await.map_err(io_error(&path))?;
-                if metadata.nlink() > 1
-                    && !self
-                        .seen_inodes
-                        .lock()
-                        .unwrap()
-                        .insert((metadata.dev(), metadata.ino()))
-                {
+                let id = FileId {
+                    device: metadata.dev(),
+                    inode: metadata.ino(),
+                };
+                if metadata.nlink() > 1 && !self.seen_files.lock().unwrap().insert(id) {
                     continue;
                 }
                 children.push(Child::File {
