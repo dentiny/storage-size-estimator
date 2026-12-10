@@ -9,6 +9,9 @@ repository = "https://github.com/dentiny/storage-size-estimator"
 
 [dependencies]
 thiserror = "2"
+tokio = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 futures = "0.3"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt"] }
