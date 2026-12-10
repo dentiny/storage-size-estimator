@@ -1,11 +1,11 @@
 use std::collections::HashSet;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use tokio::fs;
 
-use crate::{Backend, Child, Error, Result};
+use crate::error::{io_error, path_to_string};
+use crate::{Backend, Child, Result};
 
 /// Lists a local filesystem.
 ///
@@ -50,7 +50,7 @@ impl Backend for LocalBackend {
             let file_type = entry.file_type().await.map_err(io_error(&path))?;
             if file_type.is_dir() {
                 children.push(Child::Dir {
-                    path: into_string(path)?,
+                    path: path_to_string(path)?,
                 });
                 continue;
             }
@@ -74,28 +74,17 @@ impl Backend for LocalBackend {
         Ok(children)
     }
 }
-
-fn io_error(path: impl AsRef<Path>) -> impl FnOnce(std::io::Error) -> Error {
-    let path = path.as_ref().to_owned();
-    move |source| Error::Io { path, source }
-}
-
-fn into_string(path: PathBuf) -> Result<String> {
-    path.into_os_string()
-        .into_string()
-        .map_err(|path| Error::NonUtf8Path { path: path.into() })
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
     use std::fs;
     use std::os::unix::fs::symlink;
+    use std::path::Path;
 
     use tempfile::TempDir;
 
     use super::*;
-    use crate::{DirMetadata, estimate};
+    use crate::{DirMetadata, Error, estimate};
 
     fn write(root: &Path, relative: &str, size: usize) {
         let path = root.join(relative);
