@@ -8,7 +8,7 @@ pub mod object_storage;
 #[cfg(test)]
 mod test_utils;
 
-pub use backend::{Backend, Child};
+pub use backend::{Backend, Listing};
 pub use error::{Error, Result};
 pub use estimate::estimate;
 #[cfg(unix)]

@@ -1,21 +1,20 @@
 use std::future::Future;
 
-use crate::Result;
+use crate::{DirMetadata, Result};
 
-/// A direct child of a listed directory.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Child {
-    /// A file of `size` bytes.
-    File { size: u64 },
-    /// A subdirectory, which is listed recursively.
-    Dir { path: String },
+/// Direct contents of a listed directory.
+#[derive(Debug, Clone, Default)]
+pub struct Listing {
+    /// Paths of subdirectories. They are passed back to
+    /// [`Backend::list_dir`] as-is, and become keys of the estimate's result.
+    pub subdirs: Vec<String>,
+    /// Total size and count of files directly in the directory.
+    pub files: DirMetadata,
 }
 
 /// A storage that lists one directory at a time.
 pub trait Backend {
-    /// Lists the direct children of `dir`, leaving out anything the estimate
-    /// should ignore (e.g. hidden files or symlinks). Paths of returned
-    /// [`Child::Dir`]s are passed back to `list_dir` as-is, and become keys of
-    /// the estimate's result.
-    fn list_dir(&self, dir: &str) -> impl Future<Output = Result<Vec<Child>>> + Send;
+    /// Lists the direct contents of `dir`, leaving out anything the estimate
+    /// should ignore (e.g. hidden files or symlinks).
+    fn list_dir(&self, dir: &str) -> impl Future<Output = Result<Listing>> + Send;
 }

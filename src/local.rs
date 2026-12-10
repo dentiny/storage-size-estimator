@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use tokio::fs;
 
 use crate::error::{io_error, path_to_string};
-use crate::{Backend, Child, Result};
+use crate::{Backend, Listing, Result};
 
 /// Lists a local filesystem.
 ///
@@ -37,9 +37,9 @@ impl LocalBackend {
 }
 
 impl Backend for LocalBackend {
-    async fn list_dir(&self, dir: &str) -> Result<Vec<Child>> {
+    async fn list_dir(&self, dir: &str) -> Result<Listing> {
         let mut read_dir = fs::read_dir(dir).await.map_err(io_error(dir))?;
-        let mut children = Vec::new();
+        let mut listing = Listing::default();
         while let Some(entry) = read_dir.next_entry().await.map_err(io_error(dir))? {
             if entry.file_name().as_encoded_bytes().starts_with(b".") {
                 continue;
@@ -49,9 +49,7 @@ impl Backend for LocalBackend {
             // `DirEntry::metadata` don't follow symlinks.
             let file_type = entry.file_type().await.map_err(io_error(&path))?;
             if file_type.is_dir() {
-                children.push(Child::Dir {
-                    path: path_to_string(path)?,
-                });
+                listing.subdirs.push(path_to_string(path)?);
                 continue;
             }
             // Symlinks and special files.
@@ -67,13 +65,13 @@ impl Backend for LocalBackend {
             if metadata.nlink() > 1 && !self.seen_files.lock().unwrap().insert(id) {
                 continue;
             }
-            children.push(Child::File {
-                size: metadata.len(),
-            });
+            listing.files.total_size += metadata.len();
+            listing.files.file_count += 1;
         }
-        Ok(children)
+        Ok(listing)
     }
 }
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -84,33 +82,44 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::test_utils::{expected, meta, relative};
+    use crate::test_utils::{estimate_relative, expected, meta};
     use crate::{DirMetadata, Error, estimate};
 
-    fn write(root: &Path, relative: &str, size: usize) {
-        let path = root.join(relative);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, vec![0u8; size]).unwrap();
+    /// Creates a temp dir with files of the given sizes. Paths ending in `/`
+    /// are created as empty directories.
+    fn tree(files: &[(&str, usize)]) -> TempDir {
+        let tmp = TempDir::new().unwrap();
+        for (relative, size) in files {
+            let path = tmp.path().join(relative);
+            if relative.ends_with('/') {
+                fs::create_dir_all(path).unwrap();
+            } else {
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, vec![0u8; *size]).unwrap();
+            }
+        }
+        tmp
     }
 
-    fn mkdir(root: &Path, relative: &str) {
-        fs::create_dir_all(root.join(relative)).unwrap();
-    }
-
-    /// Estimates `root`, keyed by root-relative directory.
     async fn run(root: &Path) -> HashMap<String, DirMetadata> {
-        let root = root.to_str().unwrap();
-        relative(root, estimate(&LocalBackend::new(), root).await.unwrap())
+        estimate_relative(&LocalBackend::new(), root.to_str().unwrap()).await
     }
 
     #[tokio::test]
-    async fn nested_files_and_empty_dir() {
-        let tmp = TempDir::new().unwrap();
+    async fn nested_files_skipping_hidden_entries_and_symlinks() {
+        let tmp = tree(&[
+            ("a/b/c.txt", 100),
+            ("a/d.txt", 20),
+            ("e.txt", 3),
+            ("empty/", 0),
+            ("a/.hidden", 1000),
+            (".env", 10),
+            (".git/objects/blob", 100),
+        ]);
         let root = tmp.path();
-        write(root, "a/b/c.txt", 100);
-        write(root, "a/d.txt", 20);
-        write(root, "e.txt", 3);
-        mkdir(root, "empty");
+        symlink(root.join("a/d.txt"), root.join("file_link")).unwrap();
+        symlink(root.join("a"), root.join("dir_link")).unwrap();
+        symlink(root.join("missing"), root.join("dangling")).unwrap();
 
         assert_eq!(
             run(root).await,
@@ -124,64 +133,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn keys_are_full_paths() {
-        let tmp = TempDir::new().unwrap();
-        let root = tmp.path();
-        write(root, "a/x", 1);
-
-        let root = root.to_str().unwrap();
-        let result = estimate(&LocalBackend::new(), root).await.unwrap();
-        assert!(result.contains_key(root));
-        assert!(result.contains_key(&format!("{root}/a")));
-    }
-
-    #[tokio::test]
-    async fn hidden_files_and_dirs_are_skipped() {
-        let tmp = TempDir::new().unwrap();
-        let root = tmp.path();
-        write(root, "visible.txt", 1);
-        write(root, ".env", 10);
-        write(root, ".git/objects/blob", 100);
-        write(root, "a/.hidden", 1000);
-
-        assert_eq!(
-            run(root).await,
-            expected(&[("", meta(1, 1)), ("a", meta(0, 0))])
-        );
-    }
-
-    #[tokio::test]
-    async fn symlinks_are_skipped_and_not_followed() {
-        let tmp = TempDir::new().unwrap();
-        let root = tmp.path();
-        write(root, "real/file", 5);
-        symlink(root.join("real/file"), root.join("file_link")).unwrap();
-        symlink(root.join("real"), root.join("dir_link")).unwrap();
-        symlink(root.join("missing"), root.join("dangling")).unwrap();
-
-        assert_eq!(
-            run(root).await,
-            expected(&[("", meta(5, 1)), ("real", meta(5, 1))])
-        );
-    }
-
-    #[tokio::test]
     async fn hard_links_are_counted_once() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = tree(&[("a/file", 7), ("b/", 0)]);
         let root = tmp.path();
-        write(root, "a/file", 7);
-        mkdir(root, "b");
         fs::hard_link(root.join("a/file"), root.join("b/link")).unwrap();
         fs::hard_link(root.join("a/file"), root.join("b/link2")).unwrap();
 
-        let result = run(root).await;
-        assert_eq!(result[""], meta(7, 1));
-        // Which path gets the file depends on listing order.
-        let (a, b) = (result["a"], result["b"]);
-        assert_eq!(
-            meta(a.total_size + b.total_size, a.file_count + b.file_count),
-            meta(7, 1)
-        );
+        // Which of `a` and `b` gets the file depends on listing order, but the
+        // root covers both.
+        assert_eq!(run(root).await[""], meta(7, 1));
     }
 
     #[tokio::test]

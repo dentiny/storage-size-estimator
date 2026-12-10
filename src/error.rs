@@ -22,15 +22,10 @@ pub enum Error {
         /// The offending path.
         path: PathBuf,
     },
-    /// Failed to access a path on object storage.
-    #[error("object storage error at {path}: {source}")]
-    Opendal {
-        /// Path that failed to be accessed.
-        path: String,
-        /// Underlying OpenDAL error.
-        #[source]
-        source: opendal::Error,
-    },
+    /// Failed to access object storage. OpenDAL errors already carry the
+    /// path.
+    #[error(transparent)]
+    Opendal(#[from] opendal::Error),
     /// A path passed to an object storage backend isn't under its operator's
     /// root.
     #[error("{path} is not under the operator root {root}")]
@@ -46,12 +41,6 @@ pub enum Error {
 pub(crate) fn io_error(path: impl AsRef<Path>) -> impl FnOnce(std::io::Error) -> Error {
     let path = path.as_ref().to_owned();
     move |source| Error::Io { path, source }
-}
-
-/// Returns a closure for `map_err` that wraps an OpenDAL error on `path`.
-pub(crate) fn opendal_error(path: &str) -> impl FnOnce(opendal::Error) -> Error {
-    let path = path.to_owned();
-    move |source| Error::Opendal { path, source }
 }
 
 /// Converts a local path into a result key, failing if it isn't UTF-8.

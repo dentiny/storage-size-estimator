@@ -1,8 +1,7 @@
 use futures::TryStreamExt;
 use opendal::Operator;
 
-use crate::error::opendal_error;
-use crate::{Backend, Child, Error, Result};
+use crate::{Backend, Error, Listing, Result};
 
 /// Lists object storage through an OpenDAL [`Operator`], e.g. S3.
 ///
@@ -30,7 +29,7 @@ impl ObjectStorageBackend {
     }
 
     /// URL of the operator's root, e.g. `s3://bucket`. Directories passed to
-    /// [`estimate`](crate::estimate) must be this or under it.
+    /// [`estimate`](fn@crate::estimate) must be this or under it.
     pub fn root(&self) -> &str {
         &self.root
     }
@@ -39,58 +38,46 @@ impl ObjectStorageBackend {
     /// path OpenDAL lists, e.g. `s3://bucket/a` into `a/`, and the root into
     /// `/`.
     fn operator_dir(&self, dir: &str) -> Result<String> {
-        let relative = dir
-            .strip_prefix(&self.root)
-            .filter(|rest| rest.is_empty() || rest.starts_with('/'))
-            .ok_or_else(|| Error::PathOutsideRoot {
+        match dir.strip_prefix(&self.root) {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+                Ok(format!("{}/", rest.trim_matches('/')))
+            }
+            _ => Err(Error::PathOutsideRoot {
                 path: dir.to_owned(),
                 root: self.root.clone(),
-            })?
-            .trim_matches('/');
-        Ok(if relative.is_empty() {
-            "/".to_owned()
-        } else {
-            format!("{relative}/")
-        })
+            }),
+        }
     }
 }
 
 impl Backend for ObjectStorageBackend {
-    async fn list_dir(&self, dir: &str) -> Result<Vec<Child>> {
+    async fn list_dir(&self, dir: &str) -> Result<Listing> {
         let operator_dir = self.operator_dir(dir)?;
-        let mut lister = self
-            .operator
-            .lister(&operator_dir)
-            .await
-            .map_err(opendal_error(dir))?;
-        let mut children = Vec::new();
-        while let Some(entry) = lister.try_next().await.map_err(opendal_error(dir))? {
+        let mut lister = self.operator.lister(&operator_dir).await?;
+        let mut listing = Listing::default();
+        while let Some(entry) = lister.try_next().await? {
             // OpenDAL may list the directory itself, or its zero-byte marker
             // object.
             if entry.path() == operator_dir {
                 continue;
             }
-            let path = format!("{}/{}", self.root, entry.path().trim_end_matches('/'));
             let metadata = entry.metadata();
             if metadata.is_dir() {
-                children.push(Child::Dir { path });
+                let path = format!("{}/{}", self.root, entry.path().trim_end_matches('/'));
+                listing.subdirs.push(path);
                 continue;
             }
 
             // Services like S3 report the size when listing; others only
             // report it on stat.
-            let size = if metadata.is_file() {
+            listing.files.total_size += if metadata.is_file() {
                 metadata.content_length()
             } else {
-                self.operator
-                    .stat(entry.path())
-                    .await
-                    .map_err(opendal_error(&path))?
-                    .content_length()
+                self.operator.stat(entry.path()).await?.content_length()
             };
-            children.push(Child::File { size });
+            listing.files.file_count += 1;
         }
-        Ok(children)
+        Ok(listing)
     }
 }
 
@@ -100,78 +87,33 @@ mod tests {
 
     use super::*;
     use crate::estimate;
-    use crate::test_utils::{expected, meta, relative};
+    use crate::test_utils::{estimate_relative, expected, meta};
 
-    fn operator() -> Operator {
-        Operator::new(Memory::default()).unwrap()
-    }
-
-    async fn write(operator: &Operator, path: &str, size: usize) {
-        operator.write(path, vec![0u8; size]).await.unwrap();
+    /// Creates a backend over in-memory objects of the given sizes.
+    async fn backend(objects: &[(&str, usize)]) -> ObjectStorageBackend {
+        let operator = Operator::new(Memory::default()).unwrap();
+        for (path, size) in objects {
+            operator.write(path, vec![0u8; *size]).await.unwrap();
+        }
+        ObjectStorageBackend::new(operator)
     }
 
     #[tokio::test]
     async fn nested_objects_roll_up() {
-        let operator = operator();
-        write(&operator, "a/b/c.parquet", 100).await;
-        write(&operator, "a/d.parquet", 20).await;
-        write(&operator, "e.parquet", 3).await;
-        let backend = ObjectStorageBackend::new(operator);
-
-        let result = estimate(&backend, backend.root()).await.unwrap();
+        let backend = backend(&[
+            ("a/b/c.parquet", 100),
+            ("a/d.parquet", 20),
+            ("e.parquet", 3),
+            ("foo/x", 1),
+            ("foobar/y", 2),
+        ])
+        .await;
         assert_eq!(
-            relative(backend.root(), result),
+            estimate_relative(&backend, backend.root()).await,
             expected(&[
-                ("", meta(123, 3)),
+                ("", meta(126, 5)),
                 ("a", meta(120, 2)),
                 ("a/b", meta(100, 1)),
-            ])
-        );
-    }
-
-    #[tokio::test]
-    async fn keys_are_urls_under_root() {
-        let operator = operator();
-        write(&operator, "a/x", 1).await;
-        let backend = ObjectStorageBackend::new(operator);
-        let root = backend.root().to_owned();
-        assert!(root.starts_with("memory://"));
-
-        let result = estimate(&backend, &root).await.unwrap();
-        assert!(result.contains_key(&root));
-        assert!(result.contains_key(&format!("{root}/a")));
-    }
-
-    #[tokio::test]
-    async fn sub_prefix_as_root() {
-        let operator = operator();
-        write(&operator, "warehouse/t1/f", 7).await;
-        write(&operator, "warehouse/f", 1).await;
-        write(&operator, "other/f", 1000).await;
-        let backend = ObjectStorageBackend::new(operator);
-        let root = format!("{}/warehouse/", backend.root());
-
-        let result = estimate(&backend, &root).await.unwrap();
-        assert_eq!(result[&root], meta(8, 2));
-        assert_eq!(
-            result[&format!("{}/warehouse/t1", backend.root())],
-            meta(7, 1)
-        );
-        assert_eq!(result.len(), 2);
-    }
-
-    #[tokio::test]
-    async fn sibling_prefix_with_shared_name_is_separate() {
-        let operator = operator();
-        write(&operator, "foo/x", 1).await;
-        write(&operator, "foobar/y", 2).await;
-        let backend = ObjectStorageBackend::new(operator);
-
-        let result = estimate(&backend, backend.root()).await.unwrap();
-        assert_eq!(
-            relative(backend.root(), result),
-            expected(&[
-                ("", meta(3, 2)),
                 ("foo", meta(1, 1)),
                 ("foobar", meta(2, 1)),
             ])
@@ -179,8 +121,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sub_prefix_as_root() {
+        let backend =
+            backend(&[("warehouse/t1/f", 7), ("warehouse/f", 1), ("other/f", 1000)]).await;
+        let root = format!("{}/warehouse/", backend.root());
+        assert_eq!(
+            estimate_relative(&backend, &root).await,
+            expected(&[("", meta(8, 2)), ("t1", meta(7, 1))])
+        );
+    }
+
+    #[tokio::test]
     async fn path_outside_root_is_an_error() {
-        let backend = ObjectStorageBackend::new(operator());
+        let backend = backend(&[]).await;
         let outside = format!("{}2/a", backend.root());
 
         let err = estimate(&backend, &outside).await.unwrap_err();
