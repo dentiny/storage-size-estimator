@@ -1,8 +1,8 @@
 /// A single item produced by a [`Lister`](crate::Lister).
 ///
-/// `path` is relative to the listing root, uses `/` as the separator, and has
-/// no leading or trailing `/`. The root itself is the empty string, and never
-/// needs to be emitted as an entry.
+/// `path` is absolute and `/`-separated, e.g. `/data/a/b.txt` for a local
+/// filesystem or `s3://bucket/a/b.txt` for object storage. It has no trailing
+/// `/`, and must be strictly under the lister's root.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub path: String,
