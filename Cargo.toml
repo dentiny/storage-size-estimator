@@ -1,0 +1,14 @@
+[package]
+name = "storage-size-estimator"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Get the size of directories, either for filesystem or object storage."
+license = "MIT"
+repository = "https://github.com/dentiny/storage-size-estimator"
+
+[dependencies]
+thiserror = "2"
+
+[dev-dependencies]
+futures = "0.3"
