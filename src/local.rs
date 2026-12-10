@@ -102,19 +102,26 @@ mod tests {
             .unwrap()
     }
 
-    /// Maps root-relative directories (`""` for the root) to
-    /// `(total_size, file_count)`, for readable assertions.
-    fn relative(root: &Path, dirs: HashMap<String, DirMetadata>) -> HashMap<String, (u64, u64)> {
+    /// Re-keys the result by root-relative directory (`""` for the root), so
+    /// assertions don't depend on the temp dir's path.
+    fn relative(root: &Path, dirs: HashMap<String, DirMetadata>) -> HashMap<String, DirMetadata> {
         let root = root.to_str().unwrap();
         dirs.into_iter()
             .map(|(dir, meta)| {
                 let dir = dir.strip_prefix(root).unwrap().trim_start_matches('/');
-                (dir.to_owned(), (meta.total_size, meta.file_count))
+                (dir.to_owned(), meta)
             })
             .collect()
     }
 
-    fn expected(pairs: &[(&str, (u64, u64))]) -> HashMap<String, (u64, u64)> {
+    fn meta(total_size: u64, file_count: u64) -> DirMetadata {
+        DirMetadata {
+            total_size,
+            file_count,
+        }
+    }
+
+    fn expected(pairs: &[(&str, DirMetadata)]) -> HashMap<String, DirMetadata> {
         pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect()
     }
 
@@ -130,10 +137,10 @@ mod tests {
         assert_eq!(
             relative(root, run(root).await),
             expected(&[
-                ("", (123, 3)),
-                ("a", (120, 2)),
-                ("a/b", (100, 1)),
-                ("empty", (0, 0)),
+                ("", meta(123, 3)),
+                ("a", meta(120, 2)),
+                ("a/b", meta(100, 1)),
+                ("empty", meta(0, 0)),
             ])
         );
     }
@@ -161,7 +168,7 @@ mod tests {
 
         assert_eq!(
             relative(root, run(root).await),
-            expected(&[("", (1, 1)), ("a", (0, 0))])
+            expected(&[("", meta(1, 1)), ("a", meta(0, 0))])
         );
     }
 
@@ -176,7 +183,7 @@ mod tests {
 
         assert_eq!(
             relative(root, run(root).await),
-            expected(&[("", (5, 1)), ("real", (5, 1))])
+            expected(&[("", meta(5, 1)), ("real", meta(5, 1))])
         );
     }
 
@@ -190,10 +197,13 @@ mod tests {
         fs::hard_link(root.join("a/file"), root.join("b/link2")).unwrap();
 
         let result = relative(root, run(root).await);
-        assert_eq!(result[""], (7, 1));
+        assert_eq!(result[""], meta(7, 1));
         // Which path gets the file depends on listing order.
         let (a, b) = (result["a"], result["b"]);
-        assert_eq!((a.0 + b.0, a.1 + b.1), (7, 1));
+        assert_eq!(
+            meta(a.total_size + b.total_size, a.file_count + b.file_count),
+            meta(7, 1)
+        );
     }
 
     #[tokio::test]
