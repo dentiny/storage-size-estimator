@@ -1,2 +1,90 @@
 # storage-size-estimator
-Tool used to get the size of directories, either for filesystem or object storage.
+
+Recursively lists a directory, on the local filesystem or on object storage,
+and reports the total size and file count of every directory under it.
+
+## Usage
+
+```toml
+[dependencies]
+storage-size-estimator = { git = "https://github.com/dentiny/storage-size-estimator" }
+```
+
+### Local filesystem
+
+```rust
+use storage_size_estimator::{DEFAULT_MAX_CONCURRENT_LISTS, LocalBackend, estimate};
+
+let dirs = estimate(&LocalBackend::new(), "/data", DEFAULT_MAX_CONCURRENT_LISTS).await?;
+for (dir, meta) in &dirs {
+    println!("{dir:?}: {} bytes in {} files", meta.total_size, meta.file_count);
+}
+```
+
+### S3
+
+Object storage goes through [OpenDAL](https://opendal.apache.org/), so add
+`opendal = { version = "0.60", features = ["services-s3"] }` to build the
+operator. Credentials are loaded from the usual AWS environment variables and
+config files.
+
+```rust
+use opendal::{Operator, services::S3};
+use storage_size_estimator::{ObjectStorageBackend, estimate};
+
+let operator = Operator::new(S3::default().bucket("my-bucket").region("us-east-1"))?;
+let backend = ObjectStorageBackend::new(operator);
+// `backend.root()` is `s3://my-bucket`.
+let root = format!("{}/warehouse", backend.root());
+let dirs = estimate(&backend, &root, 16).await?;
+```
+
+## Output
+
+`estimate` returns a `HashMap<String, DirMetadata>` with an entry for every
+directory, including the root. Keys are `/`-separated paths relative to the
+root, with `""` for the root itself. Sizes and counts are recursive.
+
+```text
+/data
+├── a.txt               3 bytes
+└── logs/
+    ├── b.txt         100 bytes
+    └── 2026/
+        └── c.txt      20 bytes
+```
+
+| Key           | `total_size` | `file_count` |
+| ------------- | -----------: | -----------: |
+| `""`          |          123 |            3 |
+| `"logs"`      |          120 |            2 |
+| `"logs/2026"` |           20 |            1 |
+
+## What gets counted
+
+On the local filesystem (Unix only):
+
+- Hidden files and directories (names starting with `.`) are skipped, along
+  with everything under a hidden directory.
+- Symlinks are skipped and never followed. So are special files such as
+  sockets and FIFOs.
+- A file with several hard links is counted once. Deduplication spans
+  everything listed by one `LocalBackend`, so use a fresh one per estimate.
+
+On object storage, directories are `/`-delimited prefixes and every object is
+counted.
+
+## Concurrency
+
+Sibling directories are listed concurrently, with at most
+`max_concurrent_lists` listings in flight at once. Lower it if the storage
+throttles requests, e.g. S3 rate limits.
+
+## Other storages
+
+Implement the `Backend` trait, which lists one directory at a time, and pass
+it to `estimate`.
+
+## License
+
+MIT
