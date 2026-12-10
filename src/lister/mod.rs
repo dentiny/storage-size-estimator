@@ -12,5 +12,8 @@ pub trait Lister {
     /// `s3://bucket/prefix`. Every emitted entry is under it.
     fn root(&self) -> &str;
 
+    /// Recursively lists all files and directories under [`root`](Self::root),
+    /// excluding the root itself. Entries come in no particular order. If
+    /// listing fails, the stream yields an `Err`.
     fn list(&self) -> BoxStream<'_, Result<Entry>>;
 }

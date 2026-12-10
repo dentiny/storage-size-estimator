@@ -36,6 +36,8 @@ impl Aggregator {
         Self { root, dirs }
     }
 
+    /// Adds a file's size and count to all of its ancestors, or makes sure a
+    /// directory and its ancestors are present in the result.
     pub fn add(&mut self, entry: &Entry) {
         debug_assert!(
             is_strictly_under(&self.root, &entry.path),
@@ -61,6 +63,7 @@ impl Aggregator {
         }
     }
 
+    /// Returns the metadata of every directory seen, keyed by absolute path.
     pub fn finish(self) -> HashMap<String, DirMetadata> {
         self.dirs
     }
@@ -101,6 +104,7 @@ fn ancestors<'a>(root: &str, path: &'a str) -> impl Iterator<Item = &'a str> {
     })
 }
 
+/// Aggregates in-memory entries listed under `root`.
 pub fn aggregate<'a>(
     root: impl Into<String>,
     entries: impl IntoIterator<Item = &'a Entry>,
@@ -112,7 +116,8 @@ pub fn aggregate<'a>(
     aggregator.finish()
 }
 
-/// Consumes a lister's stream, stopping at the first error.
+/// Aggregates a lister's stream of entries under `root`, stopping at the
+/// first error.
 pub async fn aggregate_stream(
     root: impl Into<String>,
     entries: impl Stream<Item = Result<Entry>>,
