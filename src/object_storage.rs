@@ -1,7 +1,25 @@
-use futures::TryStreamExt;
-use opendal::Operator;
+use std::collections::HashMap;
 
-use crate::{Backend, Error, Listing, Result};
+use futures::TryStreamExt;
+use futures::stream::{self, StreamExt};
+use opendal::{Entry, Operator};
+
+use crate::{Backend, DirMetadata, Error, Listing, Result};
+
+fn add_file(map: &mut HashMap<String, DirMetadata>, key: &str, size: u64) {
+    if let Some(m) = map.get_mut(key) {
+        m.total_size += size;
+        m.file_count += 1;
+    } else {
+        map.insert(
+            key.to_owned(),
+            DirMetadata {
+                total_size: size,
+                file_count: 1,
+            },
+        );
+    }
+}
 
 /// Lists object storage through an OpenDAL [`Operator`], e.g. S3.
 ///
@@ -48,6 +66,67 @@ impl ObjectStorageBackend {
             }),
         }
     }
+
+    /// Services like S3 report the size when listing; others only report it on stat.
+    async fn entry_size(&self, entry: &Entry) -> Result<u64> {
+        let meta = entry.metadata();
+        if meta.is_file() {
+            Ok(meta.content_length())
+        } else {
+            Ok(self.operator.stat(entry.path()).await?.content_length())
+        }
+    }
+
+    /// Lists a single prefix recursively (without delimiter) and accumulates
+    /// directory totals up to `max_depth` relative to `root_prefix`.
+    async fn list_prefix_recursive(
+        &self,
+        root_prefix: &str,
+        prefix: &str,
+        max_depth: Option<usize>,
+    ) -> Result<HashMap<String, DirMetadata>> {
+        let mut lister = self.operator.lister_with(prefix).recursive(true).await?;
+        let mut map = HashMap::new();
+
+        while let Some(entry) = lister.try_next().await? {
+            let Some(rel) = entry.path().strip_prefix(root_prefix) else {
+                continue;
+            };
+            let rel = rel.trim_start_matches('/');
+            if rel.is_empty() {
+                continue;
+            }
+
+            if entry.metadata().is_dir() {
+                let dir_key = rel.trim_end_matches('/');
+                let depth = dir_key.bytes().filter(|&b| b == b'/').count() + 1;
+                if !dir_key.is_empty() && max_depth.is_none_or(|d| depth <= d) {
+                    map.entry(dir_key.to_owned()).or_default();
+                }
+                continue;
+            }
+
+            let size = self.entry_size(&entry).await?;
+            add_file(&mut map, "", size);
+            if max_depth == Some(0) {
+                continue;
+            }
+
+            // Roll up into every ancestor directory prefix of `rel`.
+            for (depth, (idx, _)) in rel
+                .bytes()
+                .enumerate()
+                .filter(|&(_, b)| b == b'/')
+                .enumerate()
+            {
+                if max_depth.is_some_and(|limit| depth + 1 > limit) {
+                    break;
+                }
+                add_file(&mut map, &rel[..idx], size);
+            }
+        }
+        Ok(map)
+    }
 }
 
 impl Backend for ObjectStorageBackend {
@@ -61,23 +140,71 @@ impl Backend for ObjectStorageBackend {
             if entry.path() == operator_dir {
                 continue;
             }
-            let metadata = entry.metadata();
-            if metadata.is_dir() {
+            if entry.metadata().is_dir() {
                 let path = format!("{}/{}", self.root, entry.path().trim_end_matches('/'));
                 listing.subdirs.push(path);
                 continue;
             }
 
-            // Services like S3 report the size when listing; others only
-            // report it on stat.
-            listing.files.total_size += if metadata.is_file() {
-                metadata.content_length()
-            } else {
-                self.operator.stat(entry.path()).await?.content_length()
-            };
+            listing.files.total_size += self.entry_size(&entry).await?;
             listing.files.file_count += 1;
         }
         Ok(listing)
+    }
+
+    /// Two-phase fast estimator for object storage:
+    /// 1. Shallow non-recursive listing of `root` to discover top-level shards.
+    /// 2. Concurrent `recursive(true)` `ListObjectsV2` streams across shards
+    ///    (1,000 objects per HTTP request instead of 1 request per directory).
+    async fn estimate_tree(
+        &self,
+        root: &str,
+        max_concurrent_lists: usize,
+        max_depth: Option<usize>,
+    ) -> Result<HashMap<String, DirMetadata>> {
+        let max_conc = max_concurrent_lists.max(1);
+        let root_prefix = self.operator_dir(root)?.trim_start_matches('/').to_owned();
+
+        // Phase 1: list root non-recursively to fan out across top-level prefixes.
+        let top = self.list_dir(root).await?;
+        let mut merged = HashMap::from([(String::new(), top.files)]);
+        if top.subdirs.is_empty() {
+            return Ok(merged);
+        }
+
+        let mut shards = Vec::with_capacity(top.subdirs.len());
+        for sub_url in top.subdirs {
+            let sub_op_dir = self.operator_dir(&sub_url)?;
+            // Ensure the top-level directory exists in the result even if empty.
+            let rel = sub_op_dir
+                .trim_start_matches('/')
+                .strip_prefix(&root_prefix)
+                .unwrap_or("")
+                .trim_matches('/');
+            if !rel.is_empty() && max_depth.is_none_or(|d| 1 <= d) {
+                merged.entry(rel.to_owned()).or_default();
+            }
+            shards.push(sub_op_dir);
+        }
+
+        // Phase 2: stream each shard concurrently with `recursive(true)`.
+        let root_prefix_ref = root_prefix.as_str();
+        let mut shard_stream = stream::iter(shards)
+            .map(|shard| async move {
+                self.list_prefix_recursive(root_prefix_ref, &shard, max_depth)
+                    .await
+            })
+            .buffer_unordered(max_conc);
+
+        while let Some(shard_map) = shard_stream.try_next().await? {
+            for (k, v) in shard_map {
+                let entry = merged.entry(k).or_default();
+                entry.total_size += v.total_size;
+                entry.file_count += v.file_count;
+            }
+        }
+
+        Ok(merged)
     }
 }
 
@@ -87,7 +214,7 @@ mod tests {
 
     use super::*;
     use crate::test_utils::{expected, meta};
-    use crate::{DEFAULT_MAX_CONCURRENT_LISTS, estimate};
+    use crate::{DEFAULT_MAX_CONCURRENT_LISTS, estimate, estimate_with_max_depth};
 
     /// Creates a backend over in-memory objects of the given sizes.
     async fn backend(objects: &[(&str, usize)]) -> ObjectStorageBackend {
@@ -116,6 +243,33 @@ mod tests {
                 ("", meta(126, 5)),
                 ("a", meta(120, 2)),
                 ("a/b", meta(100, 1)),
+                ("foo", meta(1, 1)),
+                ("foobar", meta(2, 1)),
+            ])
+        );
+        assert_eq!(
+            estimate_with_max_depth(
+                &backend,
+                backend.root(),
+                DEFAULT_MAX_CONCURRENT_LISTS,
+                Some(0)
+            )
+            .await
+            .unwrap(),
+            expected(&[("", meta(126, 5))])
+        );
+        assert_eq!(
+            estimate_with_max_depth(
+                &backend,
+                backend.root(),
+                DEFAULT_MAX_CONCURRENT_LISTS,
+                Some(1)
+            )
+            .await
+            .unwrap(),
+            expected(&[
+                ("", meta(126, 5)),
+                ("a", meta(120, 2)),
                 ("foo", meta(1, 1)),
                 ("foobar", meta(2, 1)),
             ])
