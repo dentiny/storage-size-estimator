@@ -8,16 +8,9 @@ use crate::{Backend, DirMetadata, Error, Listing, Result};
 
 fn add_file(map: &mut HashMap<String, DirMetadata>, key: &str, size: u64) {
     if let Some(m) = map.get_mut(key) {
-        m.total_size += size;
-        m.file_count += 1;
+        m.add_file(size);
     } else {
-        map.insert(
-            key.to_owned(),
-            DirMetadata {
-                total_size: size,
-                file_count: 1,
-            },
-        );
+        map.entry(key.to_owned()).or_default().add_file(size);
     }
 }
 
@@ -89,39 +82,27 @@ impl ObjectStorageBackend {
         let mut map = HashMap::new();
 
         while let Some(entry) = lister.try_next().await? {
-            let Some(rel) = entry.path().strip_prefix(root_prefix) else {
+            let Some(rel) = entry
+                .path()
+                .strip_prefix(root_prefix)
+                .map(|r| r.trim_start_matches('/'))
+                .filter(|r| !r.is_empty())
+            else {
                 continue;
             };
-            let rel = rel.trim_start_matches('/');
-            if rel.is_empty() {
-                continue;
-            }
 
             if entry.metadata().is_dir() {
-                let dir_key = rel.trim_end_matches('/');
-                let depth = dir_key.bytes().filter(|&b| b == b'/').count() + 1;
-                if !dir_key.is_empty() && max_depth.is_none_or(|d| depth <= d) {
-                    map.entry(dir_key.to_owned()).or_default();
+                let key = rel.trim_end_matches('/');
+                let depth = key.bytes().filter(|&b| b == b'/').count() + 1;
+                if !key.is_empty() && max_depth.is_none_or(|d| depth <= d) {
+                    map.entry(key.to_owned()).or_default();
                 }
                 continue;
             }
 
             let size = self.entry_size(&entry).await?;
             add_file(&mut map, "", size);
-            if max_depth == Some(0) {
-                continue;
-            }
-
-            // Roll up into every ancestor directory prefix of `rel`.
-            for (depth, (idx, _)) in rel
-                .bytes()
-                .enumerate()
-                .filter(|&(_, b)| b == b'/')
-                .enumerate()
-            {
-                if max_depth.is_some_and(|limit| depth + 1 > limit) {
-                    break;
-                }
+            for (idx, _) in rel.match_indices('/').take(max_depth.unwrap_or(usize::MAX)) {
                 add_file(&mut map, &rel[..idx], size);
             }
         }
@@ -141,13 +122,14 @@ impl Backend for ObjectStorageBackend {
                 continue;
             }
             if entry.metadata().is_dir() {
-                let path = format!("{}/{}", self.root, entry.path().trim_end_matches('/'));
-                listing.subdirs.push(path);
-                continue;
+                listing.subdirs.push(format!(
+                    "{}/{}",
+                    self.root,
+                    entry.path().trim_end_matches('/')
+                ));
+            } else {
+                listing.files.add_file(self.entry_size(&entry).await?);
             }
-
-            listing.files.total_size += self.entry_size(&entry).await?;
-            listing.files.file_count += 1;
         }
         Ok(listing)
     }
@@ -162,10 +144,7 @@ impl Backend for ObjectStorageBackend {
         max_concurrent_lists: usize,
         max_depth: Option<usize>,
     ) -> Result<HashMap<String, DirMetadata>> {
-        let max_conc = max_concurrent_lists.max(1);
         let root_prefix = self.operator_dir(root)?.trim_start_matches('/').to_owned();
-
-        // Phase 1: list root non-recursively to fan out across top-level prefixes.
         let top = self.list_dir(root).await?;
         let mut merged = HashMap::from([(String::new(), top.files)]);
         if top.subdirs.is_empty() {
@@ -174,36 +153,27 @@ impl Backend for ObjectStorageBackend {
 
         let mut shards = Vec::with_capacity(top.subdirs.len());
         for sub_url in top.subdirs {
-            let sub_op_dir = self.operator_dir(&sub_url)?;
-            // Ensure the top-level directory exists in the result even if empty.
-            let rel = sub_op_dir
-                .trim_start_matches('/')
-                .strip_prefix(&root_prefix)
-                .unwrap_or("")
-                .trim_matches('/');
-            if !rel.is_empty() && max_depth.is_none_or(|d| 1 <= d) {
-                merged.entry(rel.to_owned()).or_default();
+            if max_depth.is_none_or(|d| d >= 1)
+                && let Some(name) = sub_url.rsplit('/').next().filter(|s| !s.is_empty())
+            {
+                merged.entry(name.to_owned()).or_default();
             }
-            shards.push(sub_op_dir);
+            shards.push(self.operator_dir(&sub_url)?);
         }
 
-        // Phase 2: stream each shard concurrently with `recursive(true)`.
         let root_prefix_ref = root_prefix.as_str();
         let mut shard_stream = stream::iter(shards)
-            .map(|shard| async move {
-                self.list_prefix_recursive(root_prefix_ref, &shard, max_depth)
+            .map(|s| async move {
+                self.list_prefix_recursive(root_prefix_ref, &s, max_depth)
                     .await
             })
-            .buffer_unordered(max_conc);
+            .buffer_unordered(max_concurrent_lists.max(1));
 
         while let Some(shard_map) = shard_stream.try_next().await? {
             for (k, v) in shard_map {
-                let entry = merged.entry(k).or_default();
-                entry.total_size += v.total_size;
-                entry.file_count += v.file_count;
+                *merged.entry(k).or_default() += v;
             }
         }
-
         Ok(merged)
     }
 }
@@ -216,18 +186,17 @@ mod tests {
     use crate::test_utils::{expected, meta};
     use crate::{DEFAULT_MAX_CONCURRENT_LISTS, estimate, estimate_with_max_depth};
 
-    /// Creates a backend over in-memory objects of the given sizes.
     async fn backend(objects: &[(&str, usize)]) -> ObjectStorageBackend {
-        let operator = Operator::new(Memory::default()).unwrap();
+        let op = Operator::new(Memory::default()).unwrap();
         for (path, size) in objects {
-            operator.write(path, vec![0u8; *size]).await.unwrap();
+            op.write(path, vec![0u8; *size]).await.unwrap();
         }
-        ObjectStorageBackend::new(operator)
+        ObjectStorageBackend::new(op)
     }
 
     #[tokio::test]
     async fn nested_objects_roll_up() {
-        let backend = backend(&[
+        let b = backend(&[
             ("a/b/c.parquet", 100),
             ("a/d.parquet", 20),
             ("e.parquet", 3),
@@ -235,10 +204,9 @@ mod tests {
             ("foobar/y", 2),
         ])
         .await;
+        let run = |d| estimate_with_max_depth(&b, b.root(), DEFAULT_MAX_CONCURRENT_LISTS, d);
         assert_eq!(
-            estimate(&backend, backend.root(), DEFAULT_MAX_CONCURRENT_LISTS)
-                .await
-                .unwrap(),
+            run(None).await.unwrap(),
             expected(&[
                 ("", meta(126, 5)),
                 ("a", meta(120, 2)),
@@ -247,26 +215,9 @@ mod tests {
                 ("foobar", meta(2, 1)),
             ])
         );
+        assert_eq!(run(Some(0)).await.unwrap(), expected(&[("", meta(126, 5))]));
         assert_eq!(
-            estimate_with_max_depth(
-                &backend,
-                backend.root(),
-                DEFAULT_MAX_CONCURRENT_LISTS,
-                Some(0)
-            )
-            .await
-            .unwrap(),
-            expected(&[("", meta(126, 5))])
-        );
-        assert_eq!(
-            estimate_with_max_depth(
-                &backend,
-                backend.root(),
-                DEFAULT_MAX_CONCURRENT_LISTS,
-                Some(1)
-            )
-            .await
-            .unwrap(),
+            run(Some(1)).await.unwrap(),
             expected(&[
                 ("", meta(126, 5)),
                 ("a", meta(120, 2)),
@@ -278,11 +229,10 @@ mod tests {
 
     #[tokio::test]
     async fn sub_prefix_as_root() {
-        let backend =
-            backend(&[("warehouse/t1/f", 7), ("warehouse/f", 1), ("other/f", 1000)]).await;
-        let root = format!("{}/warehouse/", backend.root());
+        let b = backend(&[("warehouse/t1/f", 7), ("warehouse/f", 1), ("other/f", 1000)]).await;
+        let root = format!("{}/warehouse/", b.root());
         assert_eq!(
-            estimate(&backend, &root, DEFAULT_MAX_CONCURRENT_LISTS)
+            estimate(&b, &root, DEFAULT_MAX_CONCURRENT_LISTS)
                 .await
                 .unwrap(),
             expected(&[("", meta(8, 2)), ("t1", meta(7, 1))])
@@ -291,10 +241,9 @@ mod tests {
 
     #[tokio::test]
     async fn path_outside_root_is_an_error() {
-        let backend = backend(&[]).await;
-        let outside = format!("{}2/a", backend.root());
-
-        let err = estimate(&backend, &outside, DEFAULT_MAX_CONCURRENT_LISTS)
+        let b = backend(&[]).await;
+        let outside = format!("{}2/a", b.root());
+        let err = estimate(&b, &outside, DEFAULT_MAX_CONCURRENT_LISTS)
             .await
             .unwrap_err();
         assert!(matches!(err, Error::PathOutsideRoot { path, .. } if path == outside));
