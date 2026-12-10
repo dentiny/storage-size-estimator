@@ -40,16 +40,15 @@ pub async fn estimate_with_max_depth(
 
 struct DirNode {
     parent: usize,
-    key: Option<String>,
-    depth: usize,
+    key: String,
     meta: DirMetadata,
 }
 
 /// Generic bounded-concurrency iterative tree walker used by [`Backend::estimate_tree`].
 ///
 /// Uses a DFS stack and keeps at most `max_concurrent_lists` futures in flight
-/// so memory stays proportional to the directory tree rather than spawning
-/// millions of pinned futures simultaneously.
+/// so memory stays proportional to the retained directory tree rather than
+/// spawning millions of pinned futures simultaneously.
 pub(crate) async fn walk_tree<B: Backend>(
     backend: &B,
     root: &str,
@@ -59,48 +58,49 @@ pub(crate) async fn walk_tree<B: Backend>(
     let max_conc = max_concurrent_lists.max(1);
     let mut nodes = vec![DirNode {
         parent: 0,
-        key: Some(String::new()),
-        depth: 0,
+        key: String::new(),
         meta: DirMetadata::default(),
     }];
-    let mut stack = vec![(0, root.to_owned())];
+    // Pending `(target_idx, depth, path)` to list. Subdirectories deeper than
+    // `max_depth` reuse their nearest retained ancestor's `target_idx` so
+    // `nodes` stays O(1) when `max_depth == Some(0)`.
+    let mut stack = vec![(0, 0, root.to_owned())];
     let mut in_flight = FuturesUnordered::new();
 
     loop {
         while in_flight.len() < max_conc {
-            let Some((idx, path)) = stack.pop() else {
+            let Some((target_idx, depth, path)) = stack.pop() else {
                 break;
             };
-            in_flight.push(async move { (idx, backend.list_dir(&path).await) });
+            in_flight.push(async move { (target_idx, depth, backend.list_dir(&path).await) });
         }
-        let Some((idx, res)) = in_flight.next().await else {
+        let Some((target_idx, depth, res)) = in_flight.next().await else {
             break;
         };
         let listing = res?;
-        nodes[idx].meta = listing.files;
+        nodes[target_idx].meta += listing.files;
 
-        let child_depth = nodes[idx].depth + 1;
-        let parent_key = max_depth
-            .is_none_or(|d| child_depth <= d)
-            .then(|| nodes[idx].key.clone())
-            .flatten();
-
-        for subdir in listing.subdirs {
-            let key = parent_key.as_deref().map(|pk| {
+        let child_depth = depth + 1;
+        if max_depth.is_none_or(|d| child_depth <= d) {
+            let parent_key = nodes[target_idx].key.clone();
+            for subdir in listing.subdirs {
                 let name = subdir.rsplit('/').next().unwrap_or_default();
-                if pk.is_empty() {
+                let key = if parent_key.is_empty() {
                     name.to_owned()
                 } else {
-                    format!("{pk}/{name}")
-                }
-            });
-            stack.push((nodes.len(), subdir));
-            nodes.push(DirNode {
-                parent: idx,
-                key,
-                depth: child_depth,
-                meta: DirMetadata::default(),
-            });
+                    format!("{parent_key}/{name}")
+                };
+                stack.push((nodes.len(), child_depth, subdir));
+                nodes.push(DirNode {
+                    parent: target_idx,
+                    key,
+                    meta: DirMetadata::default(),
+                });
+            }
+        } else {
+            for subdir in listing.subdirs {
+                stack.push((target_idx, child_depth, subdir));
+            }
         }
     }
 
@@ -110,10 +110,7 @@ pub(crate) async fn walk_tree<B: Backend>(
         nodes[parent].meta += meta;
     }
 
-    Ok(nodes
-        .into_iter()
-        .filter_map(|n| n.key.map(|k| (k, n.meta)))
-        .collect())
+    Ok(nodes.into_iter().map(|n| (n.key, n.meta)).collect())
 }
 
 #[cfg(test)]
