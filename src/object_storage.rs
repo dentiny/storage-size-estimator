@@ -1,33 +1,10 @@
 use std::collections::HashMap;
-use std::future::Future;
-use std::time::Duration;
 
 use futures::TryStreamExt;
 use futures::stream::{self, StreamExt};
 use opendal::{Entry, Operator};
 
 use crate::{Backend, DirMetadata, Error, Listing, Result};
-
-const MAX_LIST_RETRIES: usize = 5;
-
-async fn retry_temporary<T, F, Fut>(mut op: F) -> Result<T>
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = Result<T>>,
-{
-    let mut attempt = 0;
-    loop {
-        match op().await {
-            Ok(v) => return Ok(v),
-            Err(Error::Opendal(err)) if err.is_temporary() && attempt < MAX_LIST_RETRIES => {
-                attempt += 1;
-                let delay = Duration::from_millis(200 * (1u64 << attempt.min(5)));
-                tokio::time::sleep(delay).await;
-            }
-            Err(e) => return Err(e),
-        }
-    }
-}
 
 fn add_file(map: &mut HashMap<String, DirMetadata>, key: &str, size: u64) {
     if let Some(m) = map.get_mut(key) {
@@ -108,77 +85,71 @@ impl ObjectStorageBackend {
         prefix: &str,
         max_depth: Option<usize>,
     ) -> Result<HashMap<String, DirMetadata>> {
-        retry_temporary(|| async {
-            let mut lister = self.operator.lister_with(prefix).recursive(true).await?;
-            let mut map = HashMap::new();
+        let mut lister = self.operator.lister_with(prefix).recursive(true).await?;
+        let mut map = HashMap::new();
 
-            while let Some(entry) = lister.try_next().await? {
-                let Some(rel) = entry.path().strip_prefix(root_prefix) else {
-                    continue;
-                };
-                let rel = rel.trim_start_matches('/');
-                if rel.is_empty() {
-                    continue;
-                }
-
-                if entry.metadata().is_dir() {
-                    let dir_key = rel.trim_end_matches('/');
-                    let depth = dir_key.bytes().filter(|&b| b == b'/').count() + 1;
-                    if !dir_key.is_empty() && max_depth.is_none_or(|d| depth <= d) {
-                        map.entry(dir_key.to_owned()).or_default();
-                    }
-                    continue;
-                }
-
-                let size = self.entry_size(&entry).await?;
-                add_file(&mut map, "", size);
-                if max_depth == Some(0) {
-                    continue;
-                }
-
-                // Roll up into every ancestor directory prefix of `rel`.
-                for (depth, (idx, _)) in rel
-                    .bytes()
-                    .enumerate()
-                    .filter(|&(_, b)| b == b'/')
-                    .enumerate()
-                {
-                    if max_depth.is_some_and(|limit| depth + 1 > limit) {
-                        break;
-                    }
-                    add_file(&mut map, &rel[..idx], size);
-                }
+        while let Some(entry) = lister.try_next().await? {
+            let Some(rel) = entry.path().strip_prefix(root_prefix) else {
+                continue;
+            };
+            let rel = rel.trim_start_matches('/');
+            if rel.is_empty() {
+                continue;
             }
-            Ok(map)
-        })
-        .await
+
+            if entry.metadata().is_dir() {
+                let dir_key = rel.trim_end_matches('/');
+                let depth = dir_key.bytes().filter(|&b| b == b'/').count() + 1;
+                if !dir_key.is_empty() && max_depth.is_none_or(|d| depth <= d) {
+                    map.entry(dir_key.to_owned()).or_default();
+                }
+                continue;
+            }
+
+            let size = self.entry_size(&entry).await?;
+            add_file(&mut map, "", size);
+            if max_depth == Some(0) {
+                continue;
+            }
+
+            // Roll up into every ancestor directory prefix of `rel`.
+            for (depth, (idx, _)) in rel
+                .bytes()
+                .enumerate()
+                .filter(|&(_, b)| b == b'/')
+                .enumerate()
+            {
+                if max_depth.is_some_and(|limit| depth + 1 > limit) {
+                    break;
+                }
+                add_file(&mut map, &rel[..idx], size);
+            }
+        }
+        Ok(map)
     }
 }
 
 impl Backend for ObjectStorageBackend {
     async fn list_dir(&self, dir: &str) -> Result<Listing> {
         let operator_dir = self.operator_dir(dir)?;
-        retry_temporary(|| async {
-            let mut lister = self.operator.lister(&operator_dir).await?;
-            let mut listing = Listing::default();
-            while let Some(entry) = lister.try_next().await? {
-                // OpenDAL may list the directory itself, or its zero-byte marker
-                // object.
-                if entry.path() == operator_dir {
-                    continue;
-                }
-                if entry.metadata().is_dir() {
-                    let path = format!("{}/{}", self.root, entry.path().trim_end_matches('/'));
-                    listing.subdirs.push(path);
-                    continue;
-                }
-
-                listing.files.total_size += self.entry_size(&entry).await?;
-                listing.files.file_count += 1;
+        let mut lister = self.operator.lister(&operator_dir).await?;
+        let mut listing = Listing::default();
+        while let Some(entry) = lister.try_next().await? {
+            // OpenDAL may list the directory itself, or its zero-byte marker
+            // object.
+            if entry.path() == operator_dir {
+                continue;
             }
-            Ok(listing)
-        })
-        .await
+            if entry.metadata().is_dir() {
+                let path = format!("{}/{}", self.root, entry.path().trim_end_matches('/'));
+                listing.subdirs.push(path);
+                continue;
+            }
+
+            listing.files.total_size += self.entry_size(&entry).await?;
+            listing.files.file_count += 1;
+        }
+        Ok(listing)
     }
 
     /// Two-phase fast estimator for object storage:
