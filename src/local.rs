@@ -52,19 +52,24 @@ impl Backend for LocalBackend {
                 children.push(Child::Dir {
                     path: into_string(path)?,
                 });
-            } else if file_type.is_file() {
-                let metadata = entry.metadata().await.map_err(io_error(&path))?;
-                let id = FileId {
-                    device: metadata.dev(),
-                    inode: metadata.ino(),
-                };
-                if metadata.nlink() > 1 && !self.seen_files.lock().unwrap().insert(id) {
-                    continue;
-                }
-                children.push(Child::File {
-                    size: metadata.len(),
-                });
+                continue;
             }
+            // Symlinks and special files.
+            if !file_type.is_file() {
+                continue;
+            }
+
+            let metadata = entry.metadata().await.map_err(io_error(&path))?;
+            let id = FileId {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            };
+            if metadata.nlink() > 1 && !self.seen_files.lock().unwrap().insert(id) {
+                continue;
+            }
+            children.push(Child::File {
+                size: metadata.len(),
+            });
         }
         Ok(children)
     }
