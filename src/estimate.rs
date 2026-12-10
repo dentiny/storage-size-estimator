@@ -1,8 +1,6 @@
 use std::collections::HashMap;
-use std::sync::Mutex;
 
-use futures::future::try_join_all;
-use tokio::sync::Semaphore;
+use futures::stream::{FuturesUnordered, StreamExt};
 
 use crate::{Backend, DirMetadata, Result};
 
@@ -21,49 +19,121 @@ pub async fn estimate(
     root: &str,
     max_concurrent_lists: usize,
 ) -> Result<HashMap<String, DirMetadata>> {
-    let walker = Walker {
-        backend,
-        permits: Semaphore::new(max_concurrent_lists.max(1)),
-        dirs: Mutex::default(),
-    };
-    walker.walk(root.to_owned(), String::new()).await?;
-    Ok(walker.dirs.into_inner().unwrap())
+    backend
+        .estimate_tree(root, max_concurrent_lists.max(1), None)
+        .await
 }
 
-/// State shared by all directories of one estimate.
-struct Walker<'a, B> {
-    backend: &'a B,
-    /// Bounds the number of concurrent [`Backend::list_dir`] calls.
-    permits: Semaphore,
-    /// Metadata of every directory walked so far.
-    dirs: Mutex<HashMap<String, DirMetadata>>,
+/// Like [`estimate`], but only retains directories up to `max_depth` in the
+/// returned map (`Some(0)` returns only `""`, `None` returns every directory).
+///
+/// All subdirectories are still traversed so totals are exact, while keeping
+/// memory usage small when only top-level summaries are needed.
+pub async fn estimate_with_max_depth(
+    backend: &impl Backend,
+    root: &str,
+    max_concurrent_lists: usize,
+    max_depth: Option<usize>,
+) -> Result<HashMap<String, DirMetadata>> {
+    backend
+        .estimate_tree(root, max_concurrent_lists.max(1), max_depth)
+        .await
 }
 
-impl<B: Backend> Walker<'_, B> {
-    /// Lists `dir` recursively, records its metadata under `key` (its path
-    /// relative to the root), and returns it.
-    async fn walk(&self, dir: String, key: String) -> Result<DirMetadata> {
-        let listing = {
-            let _permit = self.permits.acquire().await.expect("never closed");
-            self.backend.list_dir(&dir).await?
-        };
-        let subdirs = listing.subdirs.into_iter().map(|subdir| {
-            let name = subdir.rsplit('/').next().unwrap_or_default();
-            let sub_key = if key.is_empty() {
-                name.to_owned()
-            } else {
-                format!("{key}/{name}")
+struct DirNode {
+    parent: Option<usize>,
+    key: Option<String>,
+    depth: usize,
+    meta: DirMetadata,
+}
+
+/// Generic bounded-concurrency iterative tree walker used by [`Backend::estimate_tree`].
+///
+/// Uses a DFS stack and keeps at most `max_concurrent_lists` futures in flight
+/// so memory stays proportional to the directory tree rather than spawning
+/// millions of pinned futures simultaneously.
+pub(crate) async fn walk_tree<B: Backend>(
+    backend: &B,
+    root: &str,
+    max_concurrent_lists: usize,
+    max_depth: Option<usize>,
+) -> Result<HashMap<String, DirMetadata>> {
+    let max_conc = max_concurrent_lists.max(1);
+    let mut nodes: Vec<DirNode> = vec![DirNode {
+        parent: None,
+        key: Some(String::new()),
+        depth: 0,
+        meta: DirMetadata::default(),
+    }];
+    // Pending (node_idx, full_path) to list. LIFO (DFS) keeps the frontier small.
+    let mut stack: Vec<(usize, String)> = vec![(0, root.to_owned())];
+    let mut in_flight = FuturesUnordered::new();
+
+    loop {
+        while in_flight.len() < max_conc {
+            let Some((node_idx, path)) = stack.pop() else {
+                break;
             };
-            Box::pin(self.walk(subdir, sub_key))
-        });
-        let mut meta = listing.files;
-        for sub in try_join_all(subdirs).await? {
-            meta.total_size += sub.total_size;
-            meta.file_count += sub.file_count;
+            in_flight.push(async move {
+                let res = backend.list_dir(&path).await;
+                (node_idx, res)
+            });
         }
-        self.dirs.lock().unwrap().insert(key, meta);
-        Ok(meta)
+
+        let Some((node_idx, res)) = in_flight.next().await else {
+            break;
+        };
+        let listing = res?;
+        nodes[node_idx].meta = listing.files;
+
+        let child_depth = nodes[node_idx].depth + 1;
+        let retain_child = max_depth.is_none_or(|d| child_depth <= d);
+        let parent_key = if retain_child {
+            nodes[node_idx].key.clone()
+        } else {
+            None
+        };
+
+        for subdir in listing.subdirs {
+            let sub_key = if retain_child {
+                let name = subdir.rsplit('/').next().unwrap_or_default();
+                let pk = parent_key.as_deref().unwrap_or("");
+                Some(if pk.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{pk}/{name}")
+                })
+            } else {
+                None
+            };
+            let child_idx = nodes.len();
+            nodes.push(DirNode {
+                parent: Some(node_idx),
+                key: sub_key,
+                depth: child_depth,
+                meta: DirMetadata::default(),
+            });
+            stack.push((child_idx, subdir));
+        }
     }
+
+    // Bottom-up roll-up: since every child was pushed after its parent,
+    // `parent_idx < child_idx` always holds.
+    for i in (1..nodes.len()).rev() {
+        let meta = nodes[i].meta;
+        if let Some(parent_idx) = nodes[i].parent {
+            nodes[parent_idx].meta.total_size += meta.total_size;
+            nodes[parent_idx].meta.file_count += meta.file_count;
+        }
+    }
+
+    let mut result = HashMap::new();
+    for node in nodes {
+        if let Some(key) = node.key {
+            result.insert(key, node.meta);
+        }
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -109,6 +179,16 @@ mod tests {
                 ("a/c", meta(7, 1)),
                 ("empty", meta(0, 0)),
             ])
+        );
+        assert_eq!(
+            block_on(estimate_with_max_depth(
+                &backend,
+                "/data",
+                DEFAULT_MAX_CONCURRENT_LISTS,
+                Some(0)
+            ))
+            .unwrap(),
+            expected(&[("", meta(131, 6))])
         );
     }
 

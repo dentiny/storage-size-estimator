@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::future::Future;
 
 use crate::{DirMetadata, Result};
@@ -14,8 +15,26 @@ pub struct Listing {
 }
 
 /// A storage that lists one directory at a time.
-pub trait Backend {
+pub trait Backend: Sync {
     /// Lists the direct contents of `dir`, leaving out anything the estimate
     /// should ignore (e.g. hidden files or symlinks).
     fn list_dir(&self, dir: &str) -> impl Future<Output = Result<Listing>> + Send;
+
+    /// Estimates `root` recursively, returning metadata for directories up to
+    /// `max_depth` (`None` returns every directory; `Some(0)` returns only
+    /// `""`).
+    ///
+    /// Backends that support faster recursive listing (such as S3
+    /// `ListObjectsV2` without a delimiter) can override this method.
+    fn estimate_tree(
+        &self,
+        root: &str,
+        max_concurrent_lists: usize,
+        max_depth: Option<usize>,
+    ) -> impl Future<Output = Result<HashMap<String, DirMetadata>>> + Send
+    where
+        Self: Sized,
+    {
+        crate::estimate::walk_tree(self, root, max_concurrent_lists, max_depth)
+    }
 }
