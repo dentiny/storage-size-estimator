@@ -43,6 +43,7 @@ mod tests {
 
     use super::*;
     use crate::Error;
+    use crate::test_utils::{expected, meta};
 
     /// Maps a directory path to its children; listing any other path fails.
     struct FakeBackend(HashMap<&'static str, Vec<Child>>);
@@ -66,22 +67,11 @@ mod tests {
         }
     }
 
-    fn meta(total_size: u64, file_count: u64) -> DirMetadata {
-        DirMetadata {
-            total_size,
-            file_count,
-        }
-    }
-
     fn run(
         tree: impl IntoIterator<Item = (&'static str, Vec<Child>)>,
         root: &str,
     ) -> Result<HashMap<String, DirMetadata>> {
         block_on(estimate(&FakeBackend(tree.into_iter().collect()), root))
-    }
-
-    fn expected(pairs: &[(&str, DirMetadata)]) -> HashMap<String, DirMetadata> {
-        pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect()
     }
 
     #[test]
