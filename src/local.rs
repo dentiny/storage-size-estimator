@@ -84,6 +84,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::test_utils::{expected, meta, relative};
     use crate::{DirMetadata, Error, estimate};
 
     fn write(root: &Path, relative: &str, size: usize) {
@@ -96,33 +97,10 @@ mod tests {
         fs::create_dir_all(root.join(relative)).unwrap();
     }
 
+    /// Estimates `root`, keyed by root-relative directory.
     async fn run(root: &Path) -> HashMap<String, DirMetadata> {
-        estimate(&LocalBackend::new(), root.to_str().unwrap())
-            .await
-            .unwrap()
-    }
-
-    /// Re-keys the result by root-relative directory (`""` for the root), so
-    /// assertions don't depend on the temp dir's path.
-    fn relative(root: &Path, dirs: HashMap<String, DirMetadata>) -> HashMap<String, DirMetadata> {
         let root = root.to_str().unwrap();
-        dirs.into_iter()
-            .map(|(dir, meta)| {
-                let dir = dir.strip_prefix(root).unwrap().trim_start_matches('/');
-                (dir.to_owned(), meta)
-            })
-            .collect()
-    }
-
-    fn meta(total_size: u64, file_count: u64) -> DirMetadata {
-        DirMetadata {
-            total_size,
-            file_count,
-        }
-    }
-
-    fn expected(pairs: &[(&str, DirMetadata)]) -> HashMap<String, DirMetadata> {
-        pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+        relative(root, estimate(&LocalBackend::new(), root).await.unwrap())
     }
 
     #[tokio::test]
@@ -135,7 +113,7 @@ mod tests {
         mkdir(root, "empty");
 
         assert_eq!(
-            relative(root, run(root).await),
+            run(root).await,
             expected(&[
                 ("", meta(123, 3)),
                 ("a", meta(120, 2)),
@@ -151,8 +129,8 @@ mod tests {
         let root = tmp.path();
         write(root, "a/x", 1);
 
-        let result = run(root).await;
         let root = root.to_str().unwrap();
+        let result = estimate(&LocalBackend::new(), root).await.unwrap();
         assert!(result.contains_key(root));
         assert!(result.contains_key(&format!("{root}/a")));
     }
@@ -167,7 +145,7 @@ mod tests {
         write(root, "a/.hidden", 1000);
 
         assert_eq!(
-            relative(root, run(root).await),
+            run(root).await,
             expected(&[("", meta(1, 1)), ("a", meta(0, 0))])
         );
     }
@@ -182,7 +160,7 @@ mod tests {
         symlink(root.join("missing"), root.join("dangling")).unwrap();
 
         assert_eq!(
-            relative(root, run(root).await),
+            run(root).await,
             expected(&[("", meta(5, 1)), ("real", meta(5, 1))])
         );
     }
@@ -196,7 +174,7 @@ mod tests {
         fs::hard_link(root.join("a/file"), root.join("b/link")).unwrap();
         fs::hard_link(root.join("a/file"), root.join("b/link2")).unwrap();
 
-        let result = relative(root, run(root).await);
+        let result = run(root).await;
         assert_eq!(result[""], meta(7, 1));
         // Which path gets the file depends on listing order.
         let (a, b) = (result["a"], result["b"]);

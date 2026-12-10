@@ -5,6 +5,8 @@ pub mod estimate;
 pub mod local;
 pub mod metadata;
 pub mod object_storage;
+#[cfg(test)]
+mod test_utils;
 
 pub use backend::{Backend, Child};
 pub use error::{Error, Result};

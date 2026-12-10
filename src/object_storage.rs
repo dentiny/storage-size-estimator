@@ -96,12 +96,11 @@ impl Backend for ObjectStorageBackend {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use opendal::services::Memory;
 
     use super::*;
-    use crate::{DirMetadata, estimate};
+    use crate::estimate;
+    use crate::test_utils::{expected, meta, relative};
 
     fn operator() -> Operator {
         Operator::new(Memory::default()).unwrap()
@@ -109,31 +108,6 @@ mod tests {
 
     async fn write(operator: &Operator, path: &str, size: usize) {
         operator.write(path, vec![0u8; size]).await.unwrap();
-    }
-
-    /// Re-keys the result relative to the backend root (`""` for the root),
-    /// so assertions don't depend on the operator's name.
-    fn relative(
-        backend: &ObjectStorageBackend,
-        dirs: HashMap<String, DirMetadata>,
-    ) -> HashMap<String, DirMetadata> {
-        dirs.into_iter()
-            .map(|(dir, meta)| {
-                let dir = dir.strip_prefix(backend.root()).unwrap();
-                (dir.trim_start_matches('/').to_owned(), meta)
-            })
-            .collect()
-    }
-
-    fn meta(total_size: u64, file_count: u64) -> DirMetadata {
-        DirMetadata {
-            total_size,
-            file_count,
-        }
-    }
-
-    fn expected(pairs: &[(&str, DirMetadata)]) -> HashMap<String, DirMetadata> {
-        pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect()
     }
 
     #[tokio::test]
@@ -146,7 +120,7 @@ mod tests {
 
         let result = estimate(&backend, backend.root()).await.unwrap();
         assert_eq!(
-            relative(&backend, result),
+            relative(backend.root(), result),
             expected(&[
                 ("", meta(123, 3)),
                 ("a", meta(120, 2)),
@@ -195,7 +169,7 @@ mod tests {
 
         let result = estimate(&backend, backend.root()).await.unwrap();
         assert_eq!(
-            relative(&backend, result),
+            relative(backend.root(), result),
             expected(&[
                 ("", meta(3, 2)),
                 ("foo", meta(1, 1)),
