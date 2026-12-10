@@ -10,7 +10,7 @@ and reports the total size and file count of every directory under it.
 
 ```toml
 [dependencies]
-storage-size-estimator = "0.1"
+storage-size-estimator = "0.2"
 ```
 
 ### Local filesystem
