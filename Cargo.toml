@@ -6,6 +6,9 @@ rust-version = "1.85"
 description = "Get the size of directories, either for filesystem or object storage."
 license = "MIT"
 repository = "https://github.com/dentiny/storage-size-estimator"
+readme = "README.md"
+keywords = ["disk-usage", "storage", "filesystem", "s3", "opendal"]
+categories = ["filesystem"]
 
 [dependencies]
 futures = "0.3"

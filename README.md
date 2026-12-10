@@ -1,5 +1,8 @@
 # storage-size-estimator
 
+[![crates.io](https://img.shields.io/crates/v/storage-size-estimator.svg)](https://crates.io/crates/storage-size-estimator)
+[![docs.rs](https://img.shields.io/docsrs/storage-size-estimator)](https://docs.rs/storage-size-estimator)
+
 Recursively lists a directory, on the local filesystem or on object storage,
 and reports the total size and file count of every directory under it.
 
@@ -7,7 +10,7 @@ and reports the total size and file count of every directory under it.
 
 ```toml
 [dependencies]
-storage-size-estimator = { git = "https://github.com/dentiny/storage-size-estimator" }
+storage-size-estimator = "0.1"
 ```
 
 ### Local filesystem
