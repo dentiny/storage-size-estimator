@@ -6,19 +6,24 @@ use tokio::sync::Semaphore;
 
 use crate::{Backend, DirMetadata, Result};
 
-/// Maximum number of [`Backend::list_dir`] calls in flight at once.
-pub const MAX_CONCURRENT_LISTS: usize = 64;
+/// A reasonable `max_concurrent_lists` for [`estimate`](fn@estimate).
+pub const DEFAULT_MAX_CONCURRENT_LISTS: usize = 64;
 
 /// Recursively lists `root` and returns the metadata of every directory under
 /// it, including `root` itself. Keys are `/`-separated paths relative to
 /// `root`, e.g. `a/b`, and `""` for `root`.
 ///
-/// Sibling directories are listed concurrently, up to
-/// [`MAX_CONCURRENT_LISTS`] at once.
-pub async fn estimate(backend: &impl Backend, root: &str) -> Result<HashMap<String, DirMetadata>> {
+/// Sibling directories are listed concurrently, with at most
+/// `max_concurrent_lists` [`Backend::list_dir`] calls in flight at once; `0`
+/// is treated as `1`.
+pub async fn estimate(
+    backend: &impl Backend,
+    root: &str,
+    max_concurrent_lists: usize,
+) -> Result<HashMap<String, DirMetadata>> {
     let walker = Walker {
         backend,
-        permits: Semaphore::new(MAX_CONCURRENT_LISTS),
+        permits: Semaphore::new(max_concurrent_lists.max(1)),
         dirs: Mutex::default(),
     };
     walker.walk(root.to_owned(), String::new()).await?;
@@ -96,7 +101,7 @@ mod tests {
             ("/data/empty", listing(&[], meta(0, 0))),
         ]));
         assert_eq!(
-            block_on(estimate(&backend, "/data")).unwrap(),
+            block_on(estimate(&backend, "/data", DEFAULT_MAX_CONCURRENT_LISTS)).unwrap(),
             expected(&[
                 ("", meta(131, 6)),
                 ("a", meta(130, 4)),
@@ -133,24 +138,28 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn lists_at_most_max_concurrent_dirs_at_once() {
+    /// Estimates a root with 10 subdirectories, returning the most listings
+    /// seen in flight at once.
+    async fn peak_in_flight(max_concurrent_lists: usize) -> usize {
         let backend = CountingBackend {
-            subdirs: 2 * MAX_CONCURRENT_LISTS,
+            subdirs: 10,
             ..Default::default()
         };
-        let dirs = estimate(&backend, "/").await.unwrap();
-        let total = 2 * MAX_CONCURRENT_LISTS as u64 + 1;
-        assert_eq!(dirs[""], meta(total, total));
-        assert_eq!(
-            backend.peak_in_flight.load(Ordering::SeqCst),
-            MAX_CONCURRENT_LISTS
-        );
+        let dirs = estimate(&backend, "/", max_concurrent_lists).await.unwrap();
+        assert_eq!(dirs[""], meta(11, 11));
+        backend.peak_in_flight.load(Ordering::SeqCst)
+    }
+
+    #[tokio::test]
+    async fn lists_at_most_max_concurrent_dirs_at_once() {
+        assert_eq!(peak_in_flight(3).await, 3);
+        assert_eq!(peak_in_flight(1).await, 1);
+        assert_eq!(peak_in_flight(0).await, 1);
     }
 
     #[test]
     fn estimate_is_send() {
         fn assert_send(_: impl Send) {}
-        assert_send(estimate(&CountingBackend::default(), "/"));
+        assert_send(estimate(&CountingBackend::default(), "/", 1));
     }
 }

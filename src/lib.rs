@@ -10,7 +10,7 @@ mod test_utils;
 
 pub use backend::{Backend, Listing};
 pub use error::{Error, Result};
-pub use estimate::estimate;
+pub use estimate::{DEFAULT_MAX_CONCURRENT_LISTS, estimate};
 #[cfg(unix)]
 pub use local::LocalBackend;
 pub use metadata::DirMetadata;

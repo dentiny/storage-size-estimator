@@ -83,7 +83,7 @@ mod tests {
 
     use super::*;
     use crate::test_utils::{expected, meta};
-    use crate::{DirMetadata, Error, estimate};
+    use crate::{DEFAULT_MAX_CONCURRENT_LISTS, DirMetadata, Error, estimate};
 
     /// Creates a temp dir with files of the given sizes. Paths ending in `/`
     /// are created as empty directories.
@@ -102,9 +102,13 @@ mod tests {
     }
 
     async fn run(root: &Path) -> HashMap<String, DirMetadata> {
-        estimate(&LocalBackend::new(), root.to_str().unwrap())
-            .await
-            .unwrap()
+        estimate(
+            &LocalBackend::new(),
+            root.to_str().unwrap(),
+            DEFAULT_MAX_CONCURRENT_LISTS,
+        )
+        .await
+        .unwrap()
     }
 
     #[tokio::test]
@@ -151,9 +155,13 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let missing = tmp.path().join("missing");
 
-        let err = estimate(&LocalBackend::new(), missing.to_str().unwrap())
-            .await
-            .unwrap_err();
+        let err = estimate(
+            &LocalBackend::new(),
+            missing.to_str().unwrap(),
+            DEFAULT_MAX_CONCURRENT_LISTS,
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(err, Error::Io { path, .. } if path == missing));
     }
 }
