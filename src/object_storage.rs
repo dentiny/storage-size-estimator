@@ -87,7 +87,7 @@ mod tests {
 
     use super::*;
     use crate::estimate;
-    use crate::test_utils::{estimate_relative, expected, meta};
+    use crate::test_utils::{expected, meta};
 
     /// Creates a backend over in-memory objects of the given sizes.
     async fn backend(objects: &[(&str, usize)]) -> ObjectStorageBackend {
@@ -109,7 +109,7 @@ mod tests {
         ])
         .await;
         assert_eq!(
-            estimate_relative(&backend, backend.root()).await,
+            estimate(&backend, backend.root()).await.unwrap(),
             expected(&[
                 ("", meta(126, 5)),
                 ("a", meta(120, 2)),
@@ -126,7 +126,7 @@ mod tests {
             backend(&[("warehouse/t1/f", 7), ("warehouse/f", 1), ("other/f", 1000)]).await;
         let root = format!("{}/warehouse/", backend.root());
         assert_eq!(
-            estimate_relative(&backend, &root).await,
+            estimate(&backend, &root).await.unwrap(),
             expected(&[("", meta(8, 2)), ("t1", meta(7, 1))])
         );
     }

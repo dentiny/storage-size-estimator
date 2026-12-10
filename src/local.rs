@@ -82,7 +82,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::test_utils::{estimate_relative, expected, meta};
+    use crate::test_utils::{expected, meta};
     use crate::{DirMetadata, Error, estimate};
 
     /// Creates a temp dir with files of the given sizes. Paths ending in `/`
@@ -102,7 +102,9 @@ mod tests {
     }
 
     async fn run(root: &Path) -> HashMap<String, DirMetadata> {
-        estimate_relative(&LocalBackend::new(), root.to_str().unwrap()).await
+        estimate(&LocalBackend::new(), root.to_str().unwrap())
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
