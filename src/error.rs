@@ -16,4 +16,10 @@ pub enum Error {
         #[source]
         source: std::io::Error,
     },
+    /// A local path isn't valid UTF-8, so it can't be a key of the result.
+    #[error("path is not valid UTF-8: {}", path.display())]
+    NonUtf8Path {
+        /// The offending path.
+        path: PathBuf,
+    },
 }
