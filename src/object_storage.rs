@@ -86,8 +86,8 @@ mod tests {
     use opendal::services::Memory;
 
     use super::*;
-    use crate::estimate;
     use crate::test_utils::{expected, meta};
+    use crate::{DEFAULT_MAX_CONCURRENT_LISTS, estimate};
 
     /// Creates a backend over in-memory objects of the given sizes.
     async fn backend(objects: &[(&str, usize)]) -> ObjectStorageBackend {
@@ -109,7 +109,9 @@ mod tests {
         ])
         .await;
         assert_eq!(
-            estimate(&backend, backend.root()).await.unwrap(),
+            estimate(&backend, backend.root(), DEFAULT_MAX_CONCURRENT_LISTS)
+                .await
+                .unwrap(),
             expected(&[
                 ("", meta(126, 5)),
                 ("a", meta(120, 2)),
@@ -126,7 +128,9 @@ mod tests {
             backend(&[("warehouse/t1/f", 7), ("warehouse/f", 1), ("other/f", 1000)]).await;
         let root = format!("{}/warehouse/", backend.root());
         assert_eq!(
-            estimate(&backend, &root).await.unwrap(),
+            estimate(&backend, &root, DEFAULT_MAX_CONCURRENT_LISTS)
+                .await
+                .unwrap(),
             expected(&[("", meta(8, 2)), ("t1", meta(7, 1))])
         );
     }
@@ -136,7 +140,9 @@ mod tests {
         let backend = backend(&[]).await;
         let outside = format!("{}2/a", backend.root());
 
-        let err = estimate(&backend, &outside).await.unwrap_err();
+        let err = estimate(&backend, &outside, DEFAULT_MAX_CONCURRENT_LISTS)
+            .await
+            .unwrap_err();
         assert!(matches!(err, Error::PathOutsideRoot { path, .. } if path == outside));
     }
 }
