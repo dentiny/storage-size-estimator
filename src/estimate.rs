@@ -39,7 +39,7 @@ pub async fn estimate_with_max_depth(
 }
 
 struct DirNode {
-    parent: Option<usize>,
+    parent: usize,
     key: Option<String>,
     depth: usize,
     meta: DirMetadata,
@@ -58,35 +58,35 @@ pub(crate) async fn walk_tree<B: Backend>(
 ) -> Result<HashMap<String, DirMetadata>> {
     let max_conc = max_concurrent_lists.max(1);
     let mut nodes = vec![DirNode {
-        parent: None,
+        parent: 0,
         key: Some(String::new()),
         depth: 0,
         meta: DirMetadata::default(),
     }];
-    // Pending (node_idx, full_path) to list. LIFO (DFS) keeps the frontier small.
     let mut stack = vec![(0, root.to_owned())];
     let mut in_flight = FuturesUnordered::new();
 
     loop {
         while in_flight.len() < max_conc {
-            let Some((node_idx, path)) = stack.pop() else {
+            let Some((idx, path)) = stack.pop() else {
                 break;
             };
-            in_flight.push(async move { (node_idx, backend.list_dir(&path).await) });
+            in_flight.push(async move { (idx, backend.list_dir(&path).await) });
         }
-
-        let Some((node_idx, res)) = in_flight.next().await else {
+        let Some((idx, res)) = in_flight.next().await else {
             break;
         };
         let listing = res?;
-        nodes[node_idx].meta = listing.files;
+        nodes[idx].meta = listing.files;
 
-        let child_depth = nodes[node_idx].depth + 1;
-        let retain_child = max_depth.is_none_or(|d| child_depth <= d);
-        let parent_key = retain_child.then(|| nodes[node_idx].key.clone()).flatten();
+        let child_depth = nodes[idx].depth + 1;
+        let parent_key = max_depth
+            .is_none_or(|d| child_depth <= d)
+            .then(|| nodes[idx].key.clone())
+            .flatten();
 
         for subdir in listing.subdirs {
-            let sub_key = parent_key.as_deref().map(|pk| {
+            let key = parent_key.as_deref().map(|pk| {
                 let name = subdir.rsplit('/').next().unwrap_or_default();
                 if pk.is_empty() {
                     name.to_owned()
@@ -94,24 +94,20 @@ pub(crate) async fn walk_tree<B: Backend>(
                     format!("{pk}/{name}")
                 }
             });
-            let child_idx = nodes.len();
+            stack.push((nodes.len(), subdir));
             nodes.push(DirNode {
-                parent: Some(node_idx),
-                key: sub_key,
+                parent: idx,
+                key,
                 depth: child_depth,
                 meta: DirMetadata::default(),
             });
-            stack.push((child_idx, subdir));
         }
     }
 
     // Bottom-up roll-up: every child is pushed after its parent (`parent < child`).
     for i in (1..nodes.len()).rev() {
-        let meta = nodes[i].meta;
-        if let Some(parent_idx) = nodes[i].parent {
-            nodes[parent_idx].meta.total_size += meta.total_size;
-            nodes[parent_idx].meta.file_count += meta.file_count;
-        }
+        let (parent, meta) = (nodes[i].parent, nodes[i].meta);
+        nodes[parent].meta += meta;
     }
 
     Ok(nodes
@@ -122,7 +118,6 @@ pub(crate) async fn walk_tree<B: Backend>(
 
 #[cfg(test)]
 mod tests {
-    use std::future::{Future, ready};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use futures::executor::block_on;
@@ -131,18 +126,19 @@ mod tests {
     use crate::Listing;
     use crate::test_utils::{expected, meta};
 
-    /// Maps a directory path to its listing.
     struct FakeBackend(HashMap<&'static str, Listing>);
 
     impl Backend for FakeBackend {
-        fn list_dir(&self, dir: &str) -> impl Future<Output = Result<Listing>> + Send {
-            ready(Ok(self.0[dir].clone()))
+        async fn list_dir(&self, dir: &str) -> Result<Listing> {
+            Ok(self.0[dir].clone())
         }
     }
 
     fn listing(subdirs: &[&str], files: DirMetadata) -> Listing {
-        let subdirs = subdirs.iter().map(|dir| dir.to_string()).collect();
-        Listing { subdirs, files }
+        Listing {
+            subdirs: subdirs.iter().map(|s| (*s).to_owned()).collect(),
+            files,
+        }
     }
 
     #[test]
@@ -154,8 +150,17 @@ mod tests {
             ("/data/a/c", listing(&[], meta(7, 1))),
             ("/data/empty", listing(&[], meta(0, 0))),
         ]));
+        let run = |d| {
+            block_on(estimate_with_max_depth(
+                &backend,
+                "/data",
+                DEFAULT_MAX_CONCURRENT_LISTS,
+                d,
+            ))
+            .unwrap()
+        };
         assert_eq!(
-            block_on(estimate(&backend, "/data", DEFAULT_MAX_CONCURRENT_LISTS)).unwrap(),
+            run(None),
             expected(&[
                 ("", meta(131, 6)),
                 ("a", meta(130, 4)),
@@ -164,34 +169,17 @@ mod tests {
                 ("empty", meta(0, 0)),
             ])
         );
+        assert_eq!(run(Some(0)), expected(&[("", meta(131, 6))]));
         assert_eq!(
-            block_on(estimate_with_max_depth(
-                &backend,
-                "/data",
-                DEFAULT_MAX_CONCURRENT_LISTS,
-                Some(0)
-            ))
-            .unwrap(),
-            expected(&[("", meta(131, 6))])
-        );
-        assert_eq!(
-            block_on(estimate_with_max_depth(
-                &backend,
-                "/data",
-                DEFAULT_MAX_CONCURRENT_LISTS,
-                Some(1)
-            ))
-            .unwrap(),
+            run(Some(1)),
             expected(&[
                 ("", meta(131, 6)),
                 ("a", meta(130, 4)),
-                ("empty", meta(0, 0))
+                ("empty", meta(0, 0)),
             ])
         );
     }
 
-    /// A root with `subdirs` empty subdirectories, each holding one file,
-    /// that tracks how many listings are in flight.
     #[derive(Default)]
     struct CountingBackend {
         subdirs: usize,
@@ -201,13 +189,14 @@ mod tests {
 
     impl Backend for CountingBackend {
         async fn list_dir(&self, dir: &str) -> Result<Listing> {
-            let in_flight = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-            self.peak_in_flight.fetch_max(in_flight, Ordering::SeqCst);
+            let n = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak_in_flight.fetch_max(n, Ordering::SeqCst);
             tokio::task::yield_now().await;
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
-            let subdirs = match dir {
-                "/" => (0..self.subdirs).map(|i| format!("/{i}")).collect(),
-                _ => Vec::new(),
+            let subdirs = if dir == "/" {
+                (0..self.subdirs).map(|i| format!("/{i}")).collect()
+            } else {
+                Vec::new()
             };
             Ok(Listing {
                 subdirs,
@@ -216,23 +205,17 @@ mod tests {
         }
     }
 
-    /// Estimates a root with 10 subdirectories, returning the most listings
-    /// seen in flight at once.
-    async fn peak_in_flight(max_concurrent_lists: usize) -> usize {
-        let backend = CountingBackend {
-            subdirs: 10,
-            ..Default::default()
-        };
-        let dirs = estimate(&backend, "/", max_concurrent_lists).await.unwrap();
-        assert_eq!(dirs[""], meta(11, 11));
-        backend.peak_in_flight.load(Ordering::SeqCst)
-    }
-
     #[tokio::test]
     async fn lists_at_most_max_concurrent_dirs_at_once() {
-        assert_eq!(peak_in_flight(3).await, 3);
-        assert_eq!(peak_in_flight(1).await, 1);
-        assert_eq!(peak_in_flight(0).await, 1);
+        for (limit, want) in [(3, 3), (1, 1), (0, 1)] {
+            let backend = CountingBackend {
+                subdirs: 10,
+                ..Default::default()
+            };
+            let dirs = estimate(&backend, "/", limit).await.unwrap();
+            assert_eq!(dirs[""], meta(11, 11));
+            assert_eq!(backend.peak_in_flight.load(Ordering::SeqCst), want);
+        }
     }
 
     #[test]

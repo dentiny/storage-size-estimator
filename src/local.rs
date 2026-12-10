@@ -14,16 +14,8 @@ use crate::{Backend, Listing, Result};
 /// counted once, under the first of its paths that gets listed.
 #[derive(Debug, Default)]
 pub struct LocalBackend {
-    /// Every file with several hard links counted so far.
-    seen_files: Arc<Mutex<HashSet<FileId>>>,
-}
-
-/// Uniquely identifies a file on the local machine, shared by all of its
-/// hard links.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct FileId {
-    device: u64,
-    inode: u64,
+    /// Every file with several hard links counted so far, keyed by `(dev, ino)`.
+    seen_files: Arc<Mutex<HashSet<(u64, u64)>>>,
 }
 
 impl LocalBackend {
@@ -35,13 +27,12 @@ impl LocalBackend {
     }
 }
 
-fn list_dir_sync(dir: &str, seen_files: &Mutex<HashSet<FileId>>) -> Result<Listing> {
-    let read_dir = fs::read_dir(dir).map_err(io_error(dir))?;
+fn list_dir_sync(dir: &str, seen_files: &Mutex<HashSet<(u64, u64)>>) -> Result<Listing> {
     let mut listing = Listing::default();
     let mut hardlinked = Vec::new();
 
-    for entry_res in read_dir {
-        let entry = entry_res.map_err(io_error(dir))?;
+    for entry in fs::read_dir(dir).map_err(io_error(dir))? {
+        let entry = entry.map_err(io_error(dir))?;
         if entry.file_name().as_encoded_bytes().starts_with(b".") {
             continue;
         }
@@ -51,25 +42,13 @@ fn list_dir_sync(dir: &str, seen_files: &Mutex<HashSet<FileId>>) -> Result<Listi
         let file_type = entry.file_type().map_err(io_error(&path))?;
         if file_type.is_dir() {
             listing.subdirs.push(path_to_string(path)?);
-            continue;
-        }
-        // Symlinks and special files.
-        if !file_type.is_file() {
-            continue;
-        }
-
-        let metadata = entry.metadata().map_err(io_error(&path))?;
-        if metadata.nlink() > 1 {
-            hardlinked.push((
-                FileId {
-                    device: metadata.dev(),
-                    inode: metadata.ino(),
-                },
-                metadata.len(),
-            ));
-        } else {
-            listing.files.total_size += metadata.len();
-            listing.files.file_count += 1;
+        } else if file_type.is_file() {
+            let meta = entry.metadata().map_err(io_error(&path))?;
+            if meta.nlink() > 1 {
+                hardlinked.push(((meta.dev(), meta.ino()), meta.len()));
+            } else {
+                listing.files.add_file(meta.len());
+            }
         }
     }
 
@@ -77,12 +56,10 @@ fn list_dir_sync(dir: &str, seen_files: &Mutex<HashSet<FileId>>) -> Result<Listi
         let mut seen = seen_files.lock().unwrap();
         for (id, len) in hardlinked {
             if seen.insert(id) {
-                listing.files.total_size += len;
-                listing.files.file_count += 1;
+                listing.files.add_file(len);
             }
         }
     }
-
     Ok(listing)
 }
 
@@ -99,7 +76,6 @@ impl Backend for LocalBackend {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::fs;
     use std::os::unix::fs::symlink;
     use std::path::Path;
 
@@ -109,13 +85,11 @@ mod tests {
     use crate::test_utils::{expected, meta};
     use crate::{DEFAULT_MAX_CONCURRENT_LISTS, DirMetadata, Error, estimate};
 
-    /// Creates a temp dir with files of the given sizes. Paths ending in `/`
-    /// are created as empty directories.
     fn tree(files: &[(&str, usize)]) -> TempDir {
         let tmp = TempDir::new().unwrap();
-        for (relative, size) in files {
-            let path = tmp.path().join(relative);
-            if relative.ends_with('/') {
+        for (rel, size) in files {
+            let path = tmp.path().join(rel);
+            if rel.ends_with('/') {
                 fs::create_dir_all(path).unwrap();
             } else {
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -168,9 +142,6 @@ mod tests {
         let root = tmp.path();
         fs::hard_link(root.join("a/file"), root.join("b/link")).unwrap();
         fs::hard_link(root.join("a/file"), root.join("b/link2")).unwrap();
-
-        // Which of `a` and `b` gets the file depends on listing order, but the
-        // root covers both.
         assert_eq!(run(root).await[""], meta(7, 1));
     }
 
@@ -178,7 +149,6 @@ mod tests {
     async fn missing_root_is_an_error() {
         let tmp = TempDir::new().unwrap();
         let missing = tmp.path().join("missing");
-
         let err = estimate(
             &LocalBackend::new(),
             missing.to_str().unwrap(),
