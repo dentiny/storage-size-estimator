@@ -1,11 +1,9 @@
-pub mod aggregator;
-pub mod entry;
+pub mod backend;
 pub mod error;
-pub mod lister;
+pub mod estimate;
 pub mod metadata;
 
-pub use aggregator::{Aggregator, aggregate, aggregate_stream};
-pub use entry::{Entry, EntryKind};
+pub use backend::{Backend, Child};
 pub use error::{Error, Result};
-pub use lister::Lister;
+pub use estimate::estimate;
 pub use metadata::DirMetadata;
