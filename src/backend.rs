@@ -73,4 +73,29 @@ pub trait Backend: Sync {
     {
         crate::estimate::walk_tree(self, root, max_concurrent_lists, max_depth, cache)
     }
+
+    /// Streams each directory's final [`DirMetadata`] to `on_dir` as soon as
+    /// its subtree completes, returning the root's final metadata.
+    fn estimate_tree_stream<F, Fut>(
+        &self,
+        root: &str,
+        max_concurrent_lists: usize,
+        max_depth: Option<usize>,
+        cache: Option<&dyn DirCache>,
+        on_dir: F,
+    ) -> impl Future<Output = Result<DirMetadata>> + Send
+    where
+        Self: Sized,
+        F: FnMut(String, DirMetadata) -> Fut + Send,
+        Fut: Future<Output = Result<()>> + Send,
+    {
+        crate::estimate::walk_tree_stream(
+            self,
+            root,
+            max_concurrent_lists,
+            max_depth,
+            cache,
+            on_dir,
+        )
+    }
 }

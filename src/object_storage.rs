@@ -211,6 +211,28 @@ impl Backend for ObjectStorageBackend {
         self.estimate_tree(root, max_concurrent_lists, max_depth)
             .await
     }
+
+    async fn estimate_tree_stream<F, Fut>(
+        &self,
+        root: &str,
+        max_concurrent_lists: usize,
+        max_depth: Option<usize>,
+        _cache: Option<&dyn crate::DirCache>,
+        mut on_dir: F,
+    ) -> Result<DirMetadata>
+    where
+        F: FnMut(String, DirMetadata) -> Fut + Send,
+        Fut: std::future::Future<Output = Result<()>> + Send,
+    {
+        let mut dirs = self
+            .estimate_tree(root, max_concurrent_lists, max_depth)
+            .await?;
+        let root_meta = dirs.get("").copied().unwrap_or_default();
+        for (key, meta) in dirs.drain() {
+            on_dir(key, meta).await?;
+        }
+        Ok(root_meta)
+    }
 }
 
 #[cfg(test)]

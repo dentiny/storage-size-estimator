@@ -35,6 +35,17 @@ pub enum Error {
         /// The operator's root, e.g. `s3://bucket`.
         root: String,
     },
+    /// Traversal was stopped by an error returned from a streaming callback.
+    #[error("callback error: {0}")]
+    Callback(#[source] Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl Error {
+    /// Wraps an arbitrary error returned from an
+    /// [`estimate_stream`](crate::estimate_stream) callback.
+    pub fn callback(err: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+        Self::Callback(err.into())
+    }
 }
 
 /// Returns a closure for `map_err` that wraps an I/O error on `path`.

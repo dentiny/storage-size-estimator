@@ -15,7 +15,8 @@ pub use backend::{Backend, Listing};
 pub use cache::DirCache;
 pub use error::{Error, Result};
 pub use estimate::{
-    DEFAULT_MAX_CONCURRENT_LISTS, estimate, estimate_with_cache, estimate_with_max_depth,
+    DEFAULT_MAX_CONCURRENT_LISTS, estimate, estimate_stream, estimate_with_cache,
+    estimate_with_max_depth,
 };
 #[cfg(unix)]
 pub use local::LocalBackend;
