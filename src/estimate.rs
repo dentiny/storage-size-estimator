@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::time::SystemTime;
 
 use futures::stream::{FuturesUnordered, StreamExt};
 
@@ -42,6 +43,19 @@ struct DirNode {
     parent: usize,
     key: String,
     meta: DirMetadata,
+    own_created_at: Option<SystemTime>,
+    own_modified_at: Option<SystemTime>,
+}
+
+impl DirNode {
+    fn apply_own_timestamps(&mut self) {
+        if let Some(t) = self.own_created_at {
+            self.meta.created_at = Some(t);
+        }
+        if let Some(t) = self.own_modified_at {
+            self.meta.modified_at = Some(t);
+        }
+    }
 }
 
 /// Generic bounded-concurrency iterative tree walker used by [`Backend::estimate_tree`].
@@ -60,6 +74,8 @@ pub(crate) async fn walk_tree<B: Backend>(
         parent: 0,
         key: String::new(),
         meta: DirMetadata::default(),
+        own_created_at: None,
+        own_modified_at: None,
     }];
     // Pending `(target_idx, depth, path)` to list. Subdirectories deeper than
     // `max_depth` reuse their nearest retained ancestor's `target_idx` so
@@ -79,6 +95,10 @@ pub(crate) async fn walk_tree<B: Backend>(
         };
         let listing = res?;
         nodes[target_idx].meta += listing.files;
+        if max_depth.is_none_or(|d| depth <= d) {
+            nodes[target_idx].own_created_at = listing.created_at;
+            nodes[target_idx].own_modified_at = listing.modified_at;
+        }
 
         let child_depth = depth + 1;
         if max_depth.is_none_or(|d| child_depth <= d) {
@@ -95,6 +115,8 @@ pub(crate) async fn walk_tree<B: Backend>(
                     parent: target_idx,
                     key,
                     meta: DirMetadata::default(),
+                    own_created_at: None,
+                    own_modified_at: None,
                 });
             }
         } else {
@@ -106,9 +128,11 @@ pub(crate) async fn walk_tree<B: Backend>(
 
     // Bottom-up roll-up: every child is pushed after its parent (`parent < child`).
     for i in (1..nodes.len()).rev() {
+        nodes[i].apply_own_timestamps();
         let (parent, meta) = (nodes[i].parent, nodes[i].meta);
         nodes[parent].meta += meta;
     }
+    nodes[0].apply_own_timestamps();
 
     Ok(nodes.into_iter().map(|n| (n.key, n.meta)).collect())
 }
@@ -135,6 +159,7 @@ mod tests {
         Listing {
             subdirs: subdirs.iter().map(|s| (*s).to_owned()).collect(),
             files,
+            ..Default::default()
         }
     }
 
@@ -198,6 +223,7 @@ mod tests {
             Ok(Listing {
                 subdirs,
                 files: meta(1, 1),
+                ..Default::default()
             })
         }
     }
@@ -219,5 +245,137 @@ mod tests {
     fn estimate_is_send() {
         fn assert_send(_: impl Send) {}
         assert_send(estimate(&CountingBackend::default(), "/", 1));
+    }
+
+    fn ts(secs: u64) -> SystemTime {
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs)
+    }
+
+    fn meta_with_times(
+        total_size: u64,
+        file_count: u64,
+        created_at: Option<u64>,
+        modified_at: Option<u64>,
+    ) -> DirMetadata {
+        DirMetadata {
+            total_size,
+            file_count,
+            created_at: created_at.map(ts),
+            modified_at: modified_at.map(ts),
+        }
+    }
+
+    #[test]
+    fn timestamps_roll_up_from_descendants() {
+        let backend = FakeBackend(HashMap::from([
+            (
+                "/data",
+                listing(&["/data/a", "/data/empty"], meta_with_times(1, 1, Some(50), Some(60))),
+            ),
+            (
+                "/data/a",
+                listing(&["/data/a/b"], meta_with_times(2, 1, Some(30), Some(70))),
+            ),
+            (
+                "/data/a/b",
+                listing(&[], meta_with_times(3, 1, Some(10), Some(100))),
+            ),
+            ("/data/empty", listing(&[], meta(0, 0))),
+        ]));
+
+        let run = |d| {
+            block_on(estimate_with_max_depth(
+                &backend,
+                "/data",
+                DEFAULT_MAX_CONCURRENT_LISTS,
+                d,
+            ))
+            .unwrap()
+        };
+
+        assert_eq!(
+            run(None),
+            expected(&[
+                ("", meta_with_times(6, 3, Some(10), Some(100))),
+                ("a", meta_with_times(5, 2, Some(10), Some(100))),
+                ("a/b", meta_with_times(3, 1, Some(10), Some(100))),
+                ("empty", meta(0, 0)),
+            ])
+        );
+        assert_eq!(
+            run(Some(0)),
+            expected(&[("", meta_with_times(6, 3, Some(10), Some(100)))])
+        );
+        assert_eq!(
+            run(Some(1)),
+            expected(&[
+                ("", meta_with_times(6, 3, Some(10), Some(100))),
+                ("a", meta_with_times(5, 2, Some(10), Some(100))),
+                ("empty", meta(0, 0)),
+            ])
+        );
+    }
+
+    #[test]
+    fn own_dir_timestamps_take_precedence_over_descendants() {
+        let backend = FakeBackend(HashMap::from([
+            (
+                "/data",
+                Listing {
+                    subdirs: vec!["/data/a".to_owned()],
+                    files: meta_with_times(1, 1, Some(1), Some(999)),
+                    created_at: Some(ts(50)),
+                    modified_at: Some(ts(60)),
+                },
+            ),
+            (
+                "/data/a",
+                Listing {
+                    subdirs: vec!["/data/a/b".to_owned()],
+                    files: meta_with_times(2, 1, Some(2), Some(888)),
+                    created_at: Some(ts(70)),
+                    modified_at: Some(ts(80)),
+                },
+            ),
+            (
+                "/data/a/b",
+                Listing {
+                    subdirs: Vec::new(),
+                    files: meta_with_times(3, 1, Some(3), Some(777)),
+                    created_at: Some(ts(90)),
+                    modified_at: Some(ts(100)),
+                },
+            ),
+        ]));
+
+        let run = |d| {
+            block_on(estimate_with_max_depth(
+                &backend,
+                "/data",
+                DEFAULT_MAX_CONCURRENT_LISTS,
+                d,
+            ))
+            .unwrap()
+        };
+
+        assert_eq!(
+            run(None),
+            expected(&[
+                ("", meta_with_times(6, 3, Some(50), Some(60))),
+                ("a", meta_with_times(5, 2, Some(70), Some(80))),
+                ("a/b", meta_with_times(3, 1, Some(90), Some(100))),
+            ])
+        );
+        assert_eq!(
+            run(Some(0)),
+            expected(&[("", meta_with_times(6, 3, Some(50), Some(60)))])
+        );
+        assert_eq!(
+            run(Some(1)),
+            expected(&[
+                ("", meta_with_times(6, 3, Some(50), Some(60))),
+                ("a", meta_with_times(5, 2, Some(70), Some(80))),
+            ])
+        );
     }
 }

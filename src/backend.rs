@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::future::Future;
+use std::time::SystemTime;
 
 use crate::{DirMetadata, Result};
 
@@ -10,8 +11,17 @@ pub struct Listing {
     /// The last `/`-separated component, so no trailing `/`, names the
     /// directory in the estimate's result.
     pub subdirs: Vec<String>,
-    /// Total size and count of files directly in the directory.
+    /// Total size, count, and timestamps of files directly in the directory.
     pub files: DirMetadata,
+    /// Creation timestamp of the directory itself, if tracked natively by the
+    /// backend (e.g. a local filesystem directory inode). When `Some`, this
+    /// value is used directly for the directory instead of aggregating from
+    /// descendants.
+    pub created_at: Option<SystemTime>,
+    /// Last modification timestamp of the directory itself, if tracked
+    /// natively by the backend. When `Some`, this value is used directly for
+    /// the directory instead of aggregating from descendants.
+    pub modified_at: Option<SystemTime>,
 }
 
 /// A storage that lists one directory at a time.
