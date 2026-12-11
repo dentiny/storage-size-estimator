@@ -69,6 +69,16 @@ fn list_dir_sync(dir: &str, seen_files: &Mutex<HashSet<(u64, u64)>>) -> Result<L
 }
 
 impl Backend for LocalBackend {
+    async fn dir_modified_at(&self, dir: &str) -> Result<Option<std::time::SystemTime>> {
+        let dir = dir.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let meta = fs::metadata(&dir).map_err(io_error(&dir))?;
+            Ok(meta.modified().ok())
+        })
+        .await
+        .expect("blocking task panicked")
+    }
+
     async fn list_dir(&self, dir: &str) -> Result<Listing> {
         let dir = dir.to_owned();
         let seen_files = Arc::clone(&self.seen_files);
@@ -89,7 +99,8 @@ mod tests {
     use super::*;
     use crate::test_utils::expected;
     use crate::{
-        DEFAULT_MAX_CONCURRENT_LISTS, DirMetadata, Error, estimate, estimate_with_max_depth,
+        DEFAULT_MAX_CONCURRENT_LISTS, DirMetadata, Error, estimate, estimate_with_cache,
+        estimate_with_max_depth,
     };
 
     fn dir_meta(path: &Path, total_size: u64, file_count: u64) -> DirMetadata {
@@ -192,6 +203,49 @@ mod tests {
                 ("", dir_meta(root, 10, 1)),
                 ("a", dir_meta(&root.join("a"), 10, 1)),
                 ("empty", dir_meta(&root.join("empty"), 0, 0)),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn estimate_with_cache_reuses_unchanged_dirs_and_detects_new_entries() {
+        let tmp = tree(&[("a/x.txt", 10), ("b/y.txt", 20)]);
+        let root = tmp.path();
+
+        let first = run(root).await;
+        // Second run with no changes reuses the cached root directly.
+        let cached = estimate_with_cache(
+            &LocalBackend::new(),
+            root.to_str().unwrap(),
+            DEFAULT_MAX_CONCURRENT_LISTS,
+            None,
+            &first,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cached, first);
+
+        // Sleep briefly so filesystem mtime advances on coarse-grained clocks,
+        // then add a new file under `root` and `b/`.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(root.join("top.txt"), vec![0u8; 5]).unwrap();
+        fs::write(root.join("b/z.txt"), vec![0u8; 30]).unwrap();
+
+        let updated = estimate_with_cache(
+            &LocalBackend::new(),
+            root.to_str().unwrap(),
+            DEFAULT_MAX_CONCURRENT_LISTS,
+            None,
+            &first,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            updated,
+            expected(&[
+                ("", dir_meta(root, 65, 4)),
+                ("a", dir_meta(&root.join("a"), 10, 1)),
+                ("b", dir_meta(&root.join("b"), 50, 2)),
             ])
         );
     }

@@ -200,6 +200,17 @@ impl Backend for ObjectStorageBackend {
         }
         Ok(merged)
     }
+
+    async fn estimate_tree_with_cache(
+        &self,
+        root: &str,
+        max_concurrent_lists: usize,
+        max_depth: Option<usize>,
+        _cache: Option<&dyn crate::DirCache>,
+    ) -> Result<HashMap<String, DirMetadata>> {
+        self.estimate_tree(root, max_concurrent_lists, max_depth)
+            .await
+    }
 }
 
 #[cfg(test)]
