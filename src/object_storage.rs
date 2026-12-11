@@ -8,15 +8,15 @@ use opendal::{Entry, Operator};
 use crate::{Backend, DirMetadata, Error, Listing, Result};
 
 fn add_file(
-    map: &mut HashMap<String, DirMetadata>,
+    dirs: &mut HashMap<String, DirMetadata>,
     key: &str,
     size: u64,
     last_modified: Option<SystemTime>,
 ) {
-    if let Some(m) = map.get_mut(key) {
+    if let Some(m) = dirs.get_mut(key) {
         m.add_file_with_times(size, last_modified, last_modified);
     } else {
-        map.entry(key.to_owned())
+        dirs.entry(key.to_owned())
             .or_default()
             .add_file_with_times(size, last_modified, last_modified);
     }
