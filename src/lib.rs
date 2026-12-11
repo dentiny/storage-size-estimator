@@ -12,10 +12,7 @@ mod test_utils;
 pub use backend::{Backend, Listing};
 pub use cache::DirCache;
 pub use error::{Error, Result};
-pub use estimate::{
-    DEFAULT_MAX_CONCURRENT_LISTS, estimate, estimate_stream, estimate_with_cache,
-    estimate_with_max_depth,
-};
+pub use estimate::{DEFAULT_MAX_CONCURRENT_LISTS, estimate, estimate_stream, estimate_with_cache};
 #[cfg(unix)]
 pub use local::LocalBackend;
 pub use metadata::DirMetadata;

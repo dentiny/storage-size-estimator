@@ -7,10 +7,7 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::test_utils::expected;
-use crate::{
-    DEFAULT_MAX_CONCURRENT_LISTS, DirMetadata, Error, estimate, estimate_with_cache,
-    estimate_with_max_depth,
-};
+use crate::{DEFAULT_MAX_CONCURRENT_LISTS, DirMetadata, Error, estimate, estimate_with_cache};
 
 fn dir_meta(path: &Path, total_size: u64, file_count: u64) -> DirMetadata {
     let m = fs::metadata(path).unwrap();
@@ -62,8 +59,9 @@ async fn nested_files_skipping_hidden_entries_and_symlinks() {
     symlink(root.join("a"), root.join("dir_link")).unwrap();
     symlink(root.join("missing"), root.join("dangling")).unwrap();
 
+    let dirs = run(root).await;
     assert_eq!(
-        run(root).await,
+        dirs,
         expected(&[
             ("", dir_meta(root, 123, 3)),
             ("a", dir_meta(&root.join("a"), 120, 2)),
@@ -71,6 +69,7 @@ async fn nested_files_skipping_hidden_entries_and_symlinks() {
             ("empty", dir_meta(&root.join("empty"), 0, 0)),
         ])
     );
+    assert!(dirs[""].modified_at.is_some());
 }
 
 #[tokio::test]
@@ -80,40 +79,6 @@ async fn hard_links_are_counted_once() {
     fs::hard_link(root.join("a/file"), root.join("b/link")).unwrap();
     fs::hard_link(root.join("a/file"), root.join("b/link2")).unwrap();
     assert_eq!(run(root).await[""], dir_meta(root, 7, 1));
-}
-
-#[tokio::test]
-async fn dir_timestamps_match_filesystem_metadata_with_max_depth() {
-    let tmp = tree(&[("a/b/c.txt", 10), ("empty/", 0)]);
-    let root = tmp.path();
-
-    let top = estimate_with_max_depth(
-        &LocalBackend::new(),
-        root.to_str().unwrap(),
-        DEFAULT_MAX_CONCURRENT_LISTS,
-        Some(0),
-    )
-    .await
-    .unwrap();
-    assert_eq!(top, expected(&[("", dir_meta(root, 10, 1))]));
-    assert!(top[""].modified_at.is_some());
-
-    let depth1 = estimate_with_max_depth(
-        &LocalBackend::new(),
-        root.to_str().unwrap(),
-        DEFAULT_MAX_CONCURRENT_LISTS,
-        Some(1),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        depth1,
-        expected(&[
-            ("", dir_meta(root, 10, 1)),
-            ("a", dir_meta(&root.join("a"), 10, 1)),
-            ("empty", dir_meta(&root.join("empty"), 0, 0)),
-        ])
-    );
 }
 
 #[tokio::test]
@@ -127,7 +92,6 @@ async fn estimate_with_cache_reuses_unchanged_dirs_and_detects_new_entries() {
         &LocalBackend::new(),
         root.to_str().unwrap(),
         DEFAULT_MAX_CONCURRENT_LISTS,
-        None,
         &first,
     )
     .await
@@ -144,7 +108,6 @@ async fn estimate_with_cache_reuses_unchanged_dirs_and_detects_new_entries() {
         &LocalBackend::new(),
         root.to_str().unwrap(),
         DEFAULT_MAX_CONCURRENT_LISTS,
-        None,
         &first,
     )
     .await

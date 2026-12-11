@@ -52,7 +52,6 @@ impl NodeSlab {
 
 pub(super) struct PendingDir {
     target_idx: usize,
-    depth: usize,
     pub(super) key: String,
     pub(super) path: String,
 }
@@ -68,13 +67,11 @@ fn join_key(parent_key: &str, name: &str) -> String {
 pub(super) struct WalkState {
     slab: NodeSlab,
     pub(super) stack: Vec<PendingDir>,
-    max_depth: Option<usize>,
-    has_cache: bool,
     pub(super) root_meta: Option<DirMetadata>,
 }
 
 impl WalkState {
-    pub(super) fn new(root: String, max_depth: Option<usize>, has_cache: bool) -> Self {
+    pub(super) fn new(root: String) -> Self {
         let mut slab = NodeSlab::default();
         let root_id = slab.insert(DirNode {
             parent: None,
@@ -88,55 +85,34 @@ impl WalkState {
             slab,
             stack: vec![PendingDir {
                 target_idx: root_id,
-                depth: 0,
                 key: String::new(),
                 path: root,
             }],
-            max_depth,
-            has_cache,
             root_meta: None,
         }
     }
 
-    fn within_depth(&self, depth: usize) -> bool {
-        self.max_depth.is_none_or(|d| depth <= d)
-    }
-
     pub(super) fn record_listing(&mut self, dir: PendingDir, listing: Listing) -> Option<usize> {
-        let within_depth = self.within_depth(dir.depth);
         let node = self.slab.get_mut(dir.target_idx);
         node.meta += listing.files;
-        if within_depth {
-            node.own_created_at = listing.created_at;
-            node.own_modified_at = listing.modified_at;
-        }
+        node.own_created_at = listing.created_at;
+        node.own_modified_at = listing.modified_at;
         node.remaining_children += listing.subdirs.len();
         node.remaining_children -= 1;
 
-        let child_depth = dir.depth + 1;
-        let retain_children = self.within_depth(child_depth);
         for subdir in listing.subdirs.into_iter().rev() {
-            let child_key = if retain_children || self.has_cache {
-                let name = subdir.rsplit('/').next().unwrap_or_default();
-                join_key(&dir.key, name)
-            } else {
-                String::new()
-            };
-            let child_target = if retain_children {
-                self.slab.insert(DirNode {
-                    parent: Some(dir.target_idx),
-                    key: child_key.clone(),
-                    meta: DirMetadata::default(),
-                    own_created_at: None,
-                    own_modified_at: None,
-                    remaining_children: 1,
-                })
-            } else {
-                dir.target_idx
-            };
+            let name = subdir.rsplit('/').next().unwrap_or_default();
+            let child_key = join_key(&dir.key, name);
+            let child_id = self.slab.insert(DirNode {
+                parent: Some(dir.target_idx),
+                key: child_key.clone(),
+                meta: DirMetadata::default(),
+                own_created_at: None,
+                own_modified_at: None,
+                remaining_children: 1,
+            });
             self.stack.push(PendingDir {
-                target_idx: child_target,
-                depth: child_depth,
+                target_idx: child_id,
                 key: child_key,
                 path: subdir,
             });
@@ -156,18 +132,15 @@ impl WalkState {
         F: FnMut(String, DirMetadata) -> Fut,
         Fut: Future<Output = Result<()>>,
     {
-        let within_depth = self.within_depth(dir.depth);
         let node = self.slab.get_mut(dir.target_idx);
         node.meta += cached;
-        if within_depth {
-            node.own_created_at = cached.created_at;
-            node.own_modified_at = cached.modified_at;
-        }
+        node.own_created_at = cached.created_at;
+        node.own_modified_at = cached.modified_at;
         node.remaining_children -= 1;
         let ready = (node.remaining_children == 0).then_some(dir.target_idx);
 
-        if within_depth && let Some(cache) = cache {
-            for (desc_key, desc_meta) in cache.descendants(&dir.key, self.max_depth) {
+        if let Some(cache) = cache {
+            for (desc_key, desc_meta) in cache.descendants(&dir.key) {
                 on_dir(desc_key, desc_meta).await?;
             }
         }

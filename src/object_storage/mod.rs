@@ -129,7 +129,6 @@ impl Backend for ObjectStorageBackend {
         &self,
         root: &str,
         max_concurrent_lists: usize,
-        max_depth: Option<usize>,
         _cache: Option<&dyn DirCache>,
         mut on_dir: F,
     ) -> Result<DirMetadata>
@@ -167,7 +166,6 @@ impl Backend for ObjectStorageBackend {
                     root_prefix: root_prefix.clone(),
                     shard_prefix,
                     shard_key,
-                    max_depth,
                     filter: self.filter.clone(),
                 }));
             }

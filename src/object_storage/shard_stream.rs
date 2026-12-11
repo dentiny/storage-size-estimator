@@ -53,15 +53,13 @@ fn is_under_prefix(dir_path: &str, prefix: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// Iterates retained ancestor prefixes of `dir_path` up to `max_depth`,
-/// e.g. `"a/b/c"` yields `"a"`, `"a/b"`, `"a/b/c"`.
-fn retained_prefixes(dir_path: &str, max_depth: Option<usize>) -> impl Iterator<Item = &str> {
-    let limit = max_depth.unwrap_or(usize::MAX);
+/// Iterates ancestor prefixes of `dir_path`, e.g. `"a/b/c"` yields `"a"`,
+/// `"a/b"`, `"a/b/c"`.
+fn ancestor_prefixes(dir_path: &str) -> impl Iterator<Item = &str> {
     dir_path
         .match_indices('/')
         .map(|(idx, _)| &dir_path[..idx])
         .chain((!dir_path.is_empty()).then_some(dir_path))
-        .take(limit)
 }
 
 /// Streaming state for a single top-level shard prefix.
@@ -74,7 +72,6 @@ pub(super) struct ShardStream {
     root_url: String,
     root_prefix: String,
     lister: Lister,
-    max_depth: Option<usize>,
     filter: Option<EntryFilter>,
     /// Active nested `(key, meta)` stack; each entry is a strict prefix of the
     /// next.
@@ -94,12 +91,11 @@ impl ShardStream {
         root_prefix: String,
         shard_prefix: &str,
         shard_key: String,
-        max_depth: Option<usize>,
         filter: Option<EntryFilter>,
     ) -> Result<Self> {
         let lister = operator.lister_with(shard_prefix).recursive(true).await?;
         let mut stack = Vec::new();
-        if !shard_key.is_empty() && max_depth.is_none_or(|d| d >= 1) {
+        if !shard_key.is_empty() {
             stack.push((shard_key, DirMetadata::default()));
         }
         Ok(Self {
@@ -107,7 +103,6 @@ impl ShardStream {
             root_url,
             root_prefix,
             lister,
-            max_depth,
             filter,
             stack,
             ready: VecDeque::new(),
@@ -133,7 +128,7 @@ impl ShardStream {
             self.pop_top();
         }
         let existing = self.stack.len();
-        for prefix in retained_prefixes(dir_path, self.max_depth).skip(existing) {
+        for prefix in ancestor_prefixes(dir_path).skip(existing) {
             self.stack.push((prefix.to_owned(), DirMetadata::default()));
         }
     }
@@ -206,7 +201,6 @@ pub(super) enum ShardTask {
         root_prefix: String,
         shard_prefix: String,
         shard_key: String,
-        max_depth: Option<usize>,
         filter: Option<EntryFilter>,
     },
     Next(ShardStream),
@@ -222,7 +216,6 @@ pub(super) async fn poll_shard(
             root_prefix,
             shard_prefix,
             shard_key,
-            max_depth,
             filter,
         } => {
             ShardStream::open(
@@ -231,7 +224,6 @@ pub(super) async fn poll_shard(
                 root_prefix,
                 &shard_prefix,
                 shard_key,
-                max_depth,
                 filter,
             )
             .await?
