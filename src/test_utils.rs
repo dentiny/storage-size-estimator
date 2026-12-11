@@ -6,6 +6,8 @@ pub(crate) fn meta(total_size: u64, file_count: u64) -> DirMetadata {
     DirMetadata {
         total_size,
         file_count,
+        created_at: None,
+        modified_at: None,
     }
 }
 
