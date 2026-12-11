@@ -17,5 +17,6 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt"] }
 
 [dev-dependencies]
+more-asserts = "0.3"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt"] }

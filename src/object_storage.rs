@@ -574,13 +574,13 @@ mod tests {
         );
 
         let pos = |k: &str| order.iter().position(|x| x == k).unwrap();
-        assert!(pos("a/b/c") < pos("a/b"));
-        assert!(pos("a/b") < pos("a"));
-        assert!(pos("a/b-2") < pos("a"));
-        assert!(pos("a/b0") < pos("a"));
-        assert!(pos("a/foo") < pos("a"));
-        assert!(pos("a/foobar") < pos("a"));
-        assert!(pos("a") < pos(""));
+        more_asserts::assert_lt!(pos("a/b/c"), pos("a/b"));
+        more_asserts::assert_lt!(pos("a/b"), pos("a"));
+        more_asserts::assert_lt!(pos("a/b-2"), pos("a"));
+        more_asserts::assert_lt!(pos("a/b0"), pos("a"));
+        more_asserts::assert_lt!(pos("a/foo"), pos("a"));
+        more_asserts::assert_lt!(pos("a/foobar"), pos("a"));
+        more_asserts::assert_lt!(pos("a"), pos(""));
     }
 
     #[tokio::test]
