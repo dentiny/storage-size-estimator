@@ -135,8 +135,6 @@ pub(crate) async fn walk_tree<B: Backend>(
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use futures::executor::block_on;
-
     use super::*;
     use crate::Listing;
     use crate::test_utils::{expected, meta};
@@ -157,8 +155,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn nested_dirs_roll_up_to_all_ancestors() {
+    #[tokio::test]
+    async fn nested_dirs_roll_up_to_all_ancestors() {
         let backend = FakeBackend(HashMap::from([
             ("/data", listing(&["/data/a", "/data/empty"], meta(1, 2))),
             ("/data/a", listing(&["/data/a/b", "/data/a/c"], meta(3, 1))),
@@ -166,17 +164,9 @@ mod tests {
             ("/data/a/c", listing(&[], meta(7, 1))),
             ("/data/empty", listing(&[], meta(0, 0))),
         ]));
-        let run = |d| {
-            block_on(estimate_with_max_depth(
-                &backend,
-                "/data",
-                DEFAULT_MAX_CONCURRENT_LISTS,
-                d,
-            ))
-            .unwrap()
-        };
+        let run = |d| estimate_with_max_depth(&backend, "/data", DEFAULT_MAX_CONCURRENT_LISTS, d);
         assert_eq!(
-            run(None),
+            run(None).await.unwrap(),
             expected(&[
                 ("", meta(131, 6)),
                 ("a", meta(130, 4)),
@@ -185,9 +175,9 @@ mod tests {
                 ("empty", meta(0, 0)),
             ])
         );
-        assert_eq!(run(Some(0)), expected(&[("", meta(131, 6))]));
+        assert_eq!(run(Some(0)).await.unwrap(), expected(&[("", meta(131, 6))]));
         assert_eq!(
-            run(Some(1)),
+            run(Some(1)).await.unwrap(),
             expected(&[
                 ("", meta(131, 6)),
                 ("a", meta(130, 4)),
@@ -259,12 +249,15 @@ mod tests {
         }
     }
 
-    #[test]
-    fn timestamps_roll_up_from_descendants() {
+    #[tokio::test]
+    async fn timestamps_roll_up_from_descendants() {
         let backend = FakeBackend(HashMap::from([
             (
                 "/data",
-                listing(&["/data/a", "/data/empty"], meta_with_times(1, 1, Some(50), Some(60))),
+                listing(
+                    &["/data/a", "/data/empty"],
+                    meta_with_times(1, 1, Some(50), Some(60)),
+                ),
             ),
             (
                 "/data/a",
@@ -277,18 +270,10 @@ mod tests {
             ("/data/empty", listing(&[], meta(0, 0))),
         ]));
 
-        let run = |d| {
-            block_on(estimate_with_max_depth(
-                &backend,
-                "/data",
-                DEFAULT_MAX_CONCURRENT_LISTS,
-                d,
-            ))
-            .unwrap()
-        };
+        let run = |d| estimate_with_max_depth(&backend, "/data", DEFAULT_MAX_CONCURRENT_LISTS, d);
 
         assert_eq!(
-            run(None),
+            run(None).await.unwrap(),
             expected(&[
                 ("", meta_with_times(6, 3, Some(10), Some(100))),
                 ("a", meta_with_times(5, 2, Some(10), Some(100))),
@@ -297,11 +282,11 @@ mod tests {
             ])
         );
         assert_eq!(
-            run(Some(0)),
+            run(Some(0)).await.unwrap(),
             expected(&[("", meta_with_times(6, 3, Some(10), Some(100)))])
         );
         assert_eq!(
-            run(Some(1)),
+            run(Some(1)).await.unwrap(),
             expected(&[
                 ("", meta_with_times(6, 3, Some(10), Some(100))),
                 ("a", meta_with_times(5, 2, Some(10), Some(100))),
@@ -310,8 +295,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn own_dir_timestamps_take_precedence_over_descendants() {
+    #[tokio::test]
+    async fn own_dir_timestamps_take_precedence_over_descendants() {
         let backend = FakeBackend(HashMap::from([
             (
                 "/data",
@@ -342,18 +327,10 @@ mod tests {
             ),
         ]));
 
-        let run = |d| {
-            block_on(estimate_with_max_depth(
-                &backend,
-                "/data",
-                DEFAULT_MAX_CONCURRENT_LISTS,
-                d,
-            ))
-            .unwrap()
-        };
+        let run = |d| estimate_with_max_depth(&backend, "/data", DEFAULT_MAX_CONCURRENT_LISTS, d);
 
         assert_eq!(
-            run(None),
+            run(None).await.unwrap(),
             expected(&[
                 ("", meta_with_times(6, 3, Some(50), Some(60))),
                 ("a", meta_with_times(5, 2, Some(70), Some(80))),
@@ -361,11 +338,11 @@ mod tests {
             ])
         );
         assert_eq!(
-            run(Some(0)),
+            run(Some(0)).await.unwrap(),
             expected(&[("", meta_with_times(6, 3, Some(50), Some(60)))])
         );
         assert_eq!(
-            run(Some(1)),
+            run(Some(1)).await.unwrap(),
             expected(&[
                 ("", meta_with_times(6, 3, Some(50), Some(60))),
                 ("a", meta_with_times(5, 2, Some(70), Some(80))),
