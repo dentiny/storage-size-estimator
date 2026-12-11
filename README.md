@@ -123,6 +123,29 @@ removed, or renamed (not when existing file contents or nested subdirectories
 are modified), so use this optimization only when that heuristic fits your
 workload.
 
+## Streaming results
+
+For very large directory trees where holding the entire `HashMap` in memory is
+undesirable, use `estimate_stream` to receive each directory's `DirMetadata`
+bottom-up as soon as its subtree completes (freeing completed nodes
+immediately):
+
+```rust
+use storage_size_estimator::{DEFAULT_MAX_CONCURRENT_LISTS, LocalBackend, estimate_stream};
+
+let root_meta = estimate_stream(
+    &LocalBackend::new(),
+    "/data",
+    DEFAULT_MAX_CONCURRENT_LISTS,
+    None,
+    None,
+    |dir, meta| async move {
+        println!("{dir:?}: {} bytes", meta.total_size);
+        Ok(())
+    },
+).await?;
+```
+
 ## Other storages
 
 Implement the `Backend` trait, which lists one directory at a time, and pass

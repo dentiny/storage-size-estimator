@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::time::SystemTime;
 
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -55,12 +56,84 @@ pub async fn estimate_with_cache(
         .await
 }
 
+/// Streams each directory's final [`DirMetadata`] to `on_dir` as soon as its
+/// subtree completes, freeing completed nodes immediately so memory stays
+/// bounded by the active frontier rather than the total number of directories.
+///
+/// Directories are emitted in bottom-up order (children before parents). If
+/// `on_dir` returns an error (e.g. via [`Error::callback`](crate::Error::callback)),
+/// traversal stops early and that error is returned. Returns the root
+/// directory's final [`DirMetadata`].
+pub async fn estimate_stream<B, F, Fut>(
+    backend: &B,
+    root: &str,
+    max_concurrent_lists: usize,
+    max_depth: Option<usize>,
+    cache: Option<&dyn DirCache>,
+    on_dir: F,
+) -> Result<DirMetadata>
+where
+    B: Backend,
+    F: FnMut(String, DirMetadata) -> Fut + Send,
+    Fut: Future<Output = Result<()>> + Send,
+{
+    backend
+        .estimate_tree_stream(root, max_concurrent_lists.max(1), max_depth, cache, on_dir)
+        .await
+}
+
+/// In-flight state of a directory whose subtree has not yet finished.
+///
+/// Stored in [`NodeSlab`] and freed immediately once its subtree completes.
 struct DirNode {
-    parent: usize,
+    /// Index of the parent directory node in [`NodeSlab`] for bottom-up
+    /// roll-up (`None` only for the root directory `""`).
+    parent: Option<usize>,
     key: String,
     meta: DirMetadata,
     own_created_at: Option<SystemTime>,
     own_modified_at: Option<SystemTime>,
+    /// Number of unfinished pending/in-flight items under this directory; used
+    /// to decide when the current directory and its entire subtree have been
+    /// iterated through (reaches `0`) so the node can be emitted and freed.
+    remaining_children: usize,
+}
+
+#[derive(Default)]
+struct NodeSlab {
+    slots: Vec<Option<DirNode>>,
+    free: Vec<usize>,
+}
+
+impl NodeSlab {
+    fn insert(&mut self, node: DirNode) -> usize {
+        match self.free.pop() {
+            Some(id) => {
+                self.slots[id] = Some(node);
+                id
+            }
+            None => {
+                self.slots.push(Some(node));
+                self.slots.len() - 1
+            }
+        }
+    }
+
+    fn get_mut(&mut self, id: usize) -> &mut DirNode {
+        self.slots[id].as_mut().expect("live node")
+    }
+
+    fn remove(&mut self, id: usize) -> DirNode {
+        self.free.push(id);
+        self.slots[id].take().expect("live node")
+    }
+}
+
+struct PendingDir {
+    target_idx: usize,
+    depth: usize,
+    key: String,
+    path: String,
 }
 
 enum VisitOutcome {
@@ -76,11 +149,203 @@ fn join_key(parent_key: &str, name: &str) -> String {
     }
 }
 
+struct WalkState {
+    slab: NodeSlab,
+    stack: Vec<PendingDir>,
+    max_depth: Option<usize>,
+    has_cache: bool,
+    root_meta: Option<DirMetadata>,
+}
+
+impl WalkState {
+    fn new(root: String, max_depth: Option<usize>, has_cache: bool) -> Self {
+        let mut slab = NodeSlab::default();
+        let root_id = slab.insert(DirNode {
+            parent: None,
+            key: String::new(),
+            meta: DirMetadata::default(),
+            own_created_at: None,
+            own_modified_at: None,
+            remaining_children: 1,
+        });
+        Self {
+            slab,
+            stack: vec![PendingDir {
+                target_idx: root_id,
+                depth: 0,
+                key: String::new(),
+                path: root,
+            }],
+            max_depth,
+            has_cache,
+            root_meta: None,
+        }
+    }
+
+    fn within_depth(&self, depth: usize) -> bool {
+        self.max_depth.is_none_or(|d| depth <= d)
+    }
+
+    fn record_listing(&mut self, dir: PendingDir, listing: Listing) -> Option<usize> {
+        let within_depth = self.within_depth(dir.depth);
+        let node = self.slab.get_mut(dir.target_idx);
+        node.meta += listing.files;
+        if within_depth {
+            node.own_created_at = listing.created_at;
+            node.own_modified_at = listing.modified_at;
+        }
+        node.remaining_children += listing.subdirs.len();
+        node.remaining_children -= 1;
+
+        let child_depth = dir.depth + 1;
+        let retain_children = self.within_depth(child_depth);
+        for subdir in listing.subdirs.into_iter().rev() {
+            let child_key = if retain_children || self.has_cache {
+                let name = subdir.rsplit('/').next().unwrap_or_default();
+                join_key(&dir.key, name)
+            } else {
+                String::new()
+            };
+            let child_target = if retain_children {
+                self.slab.insert(DirNode {
+                    parent: Some(dir.target_idx),
+                    key: child_key.clone(),
+                    meta: DirMetadata::default(),
+                    own_created_at: None,
+                    own_modified_at: None,
+                    remaining_children: 1,
+                })
+            } else {
+                dir.target_idx
+            };
+            self.stack.push(PendingDir {
+                target_idx: child_target,
+                depth: child_depth,
+                key: child_key,
+                path: subdir,
+            });
+        }
+
+        (self.slab.get_mut(dir.target_idx).remaining_children == 0).then_some(dir.target_idx)
+    }
+
+    async fn record_cached<F, Fut>(
+        &mut self,
+        dir: PendingDir,
+        cached: DirMetadata,
+        cache: Option<&dyn DirCache>,
+        on_dir: &mut F,
+    ) -> Result<Option<usize>>
+    where
+        F: FnMut(String, DirMetadata) -> Fut,
+        Fut: Future<Output = Result<()>>,
+    {
+        let within_depth = self.within_depth(dir.depth);
+        let node = self.slab.get_mut(dir.target_idx);
+        node.meta += cached;
+        if within_depth {
+            node.own_created_at = cached.created_at;
+            node.own_modified_at = cached.modified_at;
+        }
+        node.remaining_children -= 1;
+        let ready = (node.remaining_children == 0).then_some(dir.target_idx);
+
+        if within_depth && let Some(cache) = cache {
+            for (desc_key, desc_meta) in cache.descendants(&dir.key, self.max_depth) {
+                on_dir(desc_key, desc_meta).await?;
+            }
+        }
+        Ok(ready)
+    }
+
+    async fn propagate_up<F, Fut>(&mut self, mut id: usize, on_dir: &mut F) -> Result<()>
+    where
+        F: FnMut(String, DirMetadata) -> Fut,
+        Fut: Future<Output = Result<()>>,
+    {
+        loop {
+            let node = self.slab.remove(id);
+            let raw_meta = node.meta;
+            let mut final_meta = raw_meta;
+            final_meta.created_at = node.own_created_at.or(final_meta.created_at);
+            final_meta.modified_at = node.own_modified_at.or(final_meta.modified_at);
+            on_dir(node.key, final_meta).await?;
+
+            match node.parent {
+                Some(p) => {
+                    let parent = self.slab.get_mut(p);
+                    parent.meta += raw_meta;
+                    parent.remaining_children -= 1;
+                    if parent.remaining_children > 0 {
+                        break;
+                    }
+                    id = p;
+                }
+                None => {
+                    self.root_meta = Some(final_meta);
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Generic bounded-concurrency iterative tree walker that streams completed
+/// directories bottom-up and frees nodes as soon as their subtrees finish.
+pub(crate) async fn walk_tree_stream<B, F, Fut>(
+    backend: &B,
+    root: &str,
+    max_concurrent_lists: usize,
+    max_depth: Option<usize>,
+    cache: Option<&dyn DirCache>,
+    mut on_dir: F,
+) -> Result<DirMetadata>
+where
+    B: Backend,
+    F: FnMut(String, DirMetadata) -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
+    let max_conc = max_concurrent_lists.max(1);
+    let mut state = WalkState::new(root.to_owned(), max_depth, cache.is_some());
+    let mut in_flight = FuturesUnordered::new();
+
+    loop {
+        while in_flight.len() < max_conc {
+            let Some(dir) = state.stack.pop() else {
+                break;
+            };
+            in_flight.push(async move {
+                if let Some(cache) = cache
+                    && let Some(cached) = cache.get(&dir.key)
+                    && cached.modified_at.is_some()
+                    && backend.dir_modified_at(&dir.path).await? == cached.modified_at
+                {
+                    return Result::Ok((dir, VisitOutcome::Cached(cached)));
+                }
+                let listing = backend.list_dir(&dir.path).await?;
+                Result::Ok((dir, VisitOutcome::Listed(listing)))
+            });
+        }
+        let Some(res) = in_flight.next().await else {
+            break;
+        };
+        let (dir, outcome) = res?;
+        let ready = match outcome {
+            VisitOutcome::Cached(cached) => {
+                state.record_cached(dir, cached, cache, &mut on_dir).await?
+            }
+            VisitOutcome::Listed(listing) => state.record_listing(dir, listing),
+        };
+        if let Some(id) = ready {
+            state.propagate_up(id, &mut on_dir).await?;
+        }
+    }
+
+    Ok(state.root_meta.unwrap_or_default())
+}
+
 /// Generic bounded-concurrency iterative tree walker used by [`Backend::estimate_tree`].
-///
-/// Uses a DFS stack and keeps at most `max_concurrent_lists` futures in flight
-/// so memory stays proportional to the retained directory tree rather than
-/// spawning millions of pinned futures simultaneously.
 pub(crate) async fn walk_tree<B: Backend>(
     backend: &B,
     root: &str,
@@ -88,106 +353,19 @@ pub(crate) async fn walk_tree<B: Backend>(
     max_depth: Option<usize>,
     cache: Option<&dyn DirCache>,
 ) -> Result<HashMap<String, DirMetadata>> {
-    let max_conc = max_concurrent_lists.max(1);
-    let mut nodes = vec![DirNode {
-        parent: 0,
-        key: String::new(),
-        meta: DirMetadata::default(),
-        own_created_at: None,
-        own_modified_at: None,
-    }];
-    // Pending `(target_idx, depth, key, path)` to visit. Subdirectories deeper
-    // than `max_depth` reuse their nearest retained ancestor's `target_idx` so
-    // `nodes` stays O(1) when `max_depth == Some(0)`.
-    let mut stack = vec![(0, 0, String::new(), root.to_owned())];
-    let mut in_flight = FuturesUnordered::new();
-    let mut cached_descendants = Vec::new();
-
-    loop {
-        while in_flight.len() < max_conc {
-            let Some((target_idx, depth, key, path)) = stack.pop() else {
-                break;
-            };
-            in_flight.push(async move {
-                if let Some(cache) = cache
-                    && let Some(cached) = cache.get(&key)
-                    && cached.modified_at.is_some()
-                    && backend.dir_modified_at(&path).await? == cached.modified_at
-                {
-                    return Result::Ok((target_idx, depth, key, VisitOutcome::Cached(cached)));
-                }
-                let listing = backend.list_dir(&path).await?;
-                Result::Ok((target_idx, depth, key, VisitOutcome::Listed(listing)))
-            });
-        }
-        let Some(res) = in_flight.next().await else {
-            break;
-        };
-        let (target_idx, depth, key, outcome) = res?;
-        let within_depth = max_depth.is_none_or(|d| depth <= d);
-
-        match outcome {
-            VisitOutcome::Cached(cached) => {
-                nodes[target_idx].meta += cached;
-                if within_depth {
-                    nodes[target_idx].own_created_at = cached.created_at;
-                    nodes[target_idx].own_modified_at = cached.modified_at;
-                    if let Some(cache) = cache {
-                        cached_descendants.extend(cache.descendants(&key, max_depth));
-                    }
-                }
-            }
-            VisitOutcome::Listed(listing) => {
-                nodes[target_idx].meta += listing.files;
-                if within_depth {
-                    nodes[target_idx].own_created_at = listing.created_at;
-                    nodes[target_idx].own_modified_at = listing.modified_at;
-                }
-
-                let child_depth = depth + 1;
-                if max_depth.is_none_or(|d| child_depth <= d) {
-                    for subdir in listing.subdirs {
-                        let name = subdir.rsplit('/').next().unwrap_or_default();
-                        let child_key = join_key(&key, name);
-                        stack.push((nodes.len(), child_depth, child_key.clone(), subdir));
-                        nodes.push(DirNode {
-                            parent: target_idx,
-                            key: child_key,
-                            meta: DirMetadata::default(),
-                            own_created_at: None,
-                            own_modified_at: None,
-                        });
-                    }
-                } else {
-                    for subdir in listing.subdirs {
-                        let child_key = if cache.is_some() {
-                            let name = subdir.rsplit('/').next().unwrap_or_default();
-                            join_key(&key, name)
-                        } else {
-                            String::new()
-                        };
-                        stack.push((target_idx, child_depth, child_key, subdir));
-                    }
-                }
-            }
-        }
-    }
-
-    // Bottom-up roll-up: every child is pushed after its parent (`parent < child`).
-    for i in (1..nodes.len()).rev() {
-        let (parent, meta) = (nodes[i].parent, nodes[i].meta);
-        nodes[parent].meta += meta;
-    }
-
-    let mut result: HashMap<String, DirMetadata> = nodes
-        .into_iter()
-        .map(|mut n| {
-            n.meta.created_at = n.own_created_at.or(n.meta.created_at);
-            n.meta.modified_at = n.own_modified_at.or(n.meta.modified_at);
-            (n.key, n.meta)
-        })
-        .collect();
-    result.extend(cached_descendants);
+    let mut result = HashMap::new();
+    walk_tree_stream(
+        backend,
+        root,
+        max_concurrent_lists,
+        max_depth,
+        cache,
+        |key, meta| {
+            result.insert(key, meta);
+            std::future::ready(Ok(()))
+        },
+    )
+    .await?;
     Ok(result)
 }
 
@@ -599,5 +777,82 @@ mod tests {
             top_only,
             expected(&[("", meta_with_times(77, 5, Some(10), Some(101)))])
         );
+    }
+
+    #[tokio::test]
+    async fn estimate_stream_emits_bottom_up_and_returns_root_meta() {
+        let backend = FakeBackend(HashMap::from([
+            ("/data", listing(&["/data/a", "/data/empty"], meta(1, 2))),
+            ("/data/a", listing(&["/data/a/b", "/data/a/c"], meta(3, 1))),
+            ("/data/a/b", listing(&[], meta(120, 2))),
+            ("/data/a/c", listing(&[], meta(7, 1))),
+            ("/data/empty", listing(&[], meta(0, 0))),
+        ]));
+
+        let mut order = Vec::new();
+        let mut seen = HashMap::new();
+        let root_meta = estimate_stream(&backend, "/data", 1, None, None, |key, m| {
+            order.push(key.clone());
+            seen.insert(key, m);
+            std::future::ready(Ok(()))
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(root_meta, meta(131, 6));
+        assert_eq!(
+            seen,
+            expected(&[
+                ("", meta(131, 6)),
+                ("a", meta(130, 4)),
+                ("a/b", meta(120, 2)),
+                ("a/c", meta(7, 1)),
+                ("empty", meta(0, 0)),
+            ])
+        );
+        // Children are emitted before their parents; root is always last.
+        let pos = |k: &str| order.iter().position(|x| x == k).unwrap();
+        assert!(pos("a/b") < pos("a"));
+        assert!(pos("a/c") < pos("a"));
+        assert!(pos("a") < pos(""));
+        assert!(pos("empty") < pos(""));
+    }
+
+    #[tokio::test]
+    async fn estimate_stream_stops_early_on_callback_error() {
+        let backend = TrackingBackend::new(HashMap::from([
+            ("/data", listing(&["/data/a", "/data/b"], meta(1, 1))),
+            ("/data/a", listing(&[], meta(2, 1))),
+            ("/data/b", listing(&["/data/b/c"], meta(3, 1))),
+            ("/data/b/c", listing(&[], meta(4, 1))),
+        ]));
+
+        let err = estimate_stream(&backend, "/data", 1, None, None, |key, _| {
+            let res = if key == "a" {
+                Err(crate::Error::callback("stop"))
+            } else {
+                Ok(())
+            };
+            std::future::ready(res)
+        })
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, crate::Error::Callback(_)));
+        // Traversal stopped after `"a"` without listing `/data/b` or `/data/b/c`.
+        assert_eq!(backend.take_listed(), vec!["/data", "/data/a"]);
+    }
+
+    #[test]
+    fn estimate_stream_is_send() {
+        fn assert_send(_: impl Send) {}
+        assert_send(estimate_stream(
+            &CountingBackend::default(),
+            "/",
+            1,
+            None,
+            None,
+            |_, _| std::future::ready(Ok(())),
+        ));
     }
 }
