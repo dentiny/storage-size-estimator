@@ -82,14 +82,20 @@ where
         .await
 }
 
+/// In-flight state of a directory whose subtree has not yet finished.
+///
+/// Stored in [`NodeSlab`] and freed immediately once its subtree completes.
 struct DirNode {
+    /// Index of the parent directory node in [`NodeSlab`] for bottom-up
+    /// roll-up (`None` only for the root directory `""`).
     parent: Option<usize>,
     key: String,
     meta: DirMetadata,
     own_created_at: Option<SystemTime>,
     own_modified_at: Option<SystemTime>,
-    /// Number of unfinished pending/in-flight items that still need to roll up
-    /// into this node before it can be emitted and freed.
+    /// Number of unfinished pending/in-flight items under this directory; used
+    /// to decide when the current directory and its entire subtree have been
+    /// iterated through (reaches `0`) so the node can be emitted and freed.
     remaining_children: usize,
 }
 
