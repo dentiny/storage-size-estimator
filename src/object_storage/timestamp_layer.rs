@@ -6,7 +6,7 @@ use opendal::raw::{
     OpWrite, RpCreateDir, RpPresign, RpRename, RpRestore, RpStat, Service, ServiceInfo, Servicer,
     Timestamp, oio,
 };
-use opendal::{Capability, Hints, OperationContext};
+use opendal::{Capability, OperationContext};
 
 /// Test layer that attaches deterministic `last_modified` timestamps to
 /// entries returned by `Memory` (which doesn't store timestamps).
@@ -68,10 +68,6 @@ impl Service for TimestampService {
 
     fn capability(&self) -> Capability {
         self.inner.capability()
-    }
-
-    fn hints(&self) -> Hints {
-        self.inner.hints()
     }
 
     async fn create_dir(
