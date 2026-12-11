@@ -812,10 +812,10 @@ mod tests {
         );
         // Children are emitted before their parents; root is always last.
         let pos = |k: &str| order.iter().position(|x| x == k).unwrap();
-        assert!(pos("a/b") < pos("a"));
-        assert!(pos("a/c") < pos("a"));
-        assert!(pos("a") < pos(""));
-        assert!(pos("empty") < pos(""));
+        more_asserts::assert_lt!(pos("a/b"), pos("a"));
+        more_asserts::assert_lt!(pos("a/c"), pos("a"));
+        more_asserts::assert_lt!(pos("a"), pos(""));
+        more_asserts::assert_lt!(pos("empty"), pos(""));
     }
 
     #[tokio::test]
