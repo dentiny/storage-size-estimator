@@ -37,13 +37,15 @@ pub trait Backend: Sync {
     /// Used by [`estimate_with_cache`](fn@crate::estimate_with_cache) to skip
     /// listing directories whose `modified_at` matches the cache. Backends
     /// returning `Ok(None)` never prune via the cache.
-    fn dir_modified_at(&self, _dir: &str) -> impl Future<Output = Result<Option<SystemTime>>> + Send {
+    fn dir_modified_at(
+        &self,
+        _dir: &str,
+    ) -> impl Future<Output = Result<Option<SystemTime>>> + Send {
         async { Ok(None) }
     }
 
-    /// Estimates `root` recursively, returning metadata for directories up to
-    /// `max_depth` (`None` returns every directory; `Some(0)` returns only
-    /// `""`).
+    /// Estimates `root` recursively, returning metadata for every directory
+    /// under `root` (including `""` for `root`).
     ///
     /// Backends that support faster recursive listing (such as S3
     /// `ListObjectsV2` without a delimiter) can override
@@ -52,12 +54,11 @@ pub trait Backend: Sync {
         &self,
         root: &str,
         max_concurrent_lists: usize,
-        max_depth: Option<usize>,
     ) -> impl Future<Output = Result<HashMap<String, DirMetadata>>> + Send
     where
         Self: Sized,
     {
-        self.estimate_tree_with_cache(root, max_concurrent_lists, max_depth, None)
+        self.estimate_tree_with_cache(root, max_concurrent_lists, None)
     }
 
     /// Like [`estimate_tree`](Self::estimate_tree), but accepts an optional
@@ -66,7 +67,6 @@ pub trait Backend: Sync {
         &self,
         root: &str,
         max_concurrent_lists: usize,
-        max_depth: Option<usize>,
         cache: Option<&dyn DirCache>,
     ) -> impl Future<Output = Result<HashMap<String, DirMetadata>>> + Send
     where
@@ -74,16 +74,10 @@ pub trait Backend: Sync {
     {
         async move {
             let mut result = HashMap::new();
-            self.estimate_tree_stream(
-                root,
-                max_concurrent_lists,
-                max_depth,
-                cache,
-                |key, meta| {
-                    result.insert(key, meta);
-                    std::future::ready(Ok(()))
-                },
-            )
+            self.estimate_tree_stream(root, max_concurrent_lists, cache, |key, meta| {
+                result.insert(key, meta);
+                std::future::ready(Ok(()))
+            })
             .await?;
             Ok(result)
         }
@@ -95,7 +89,6 @@ pub trait Backend: Sync {
         &self,
         root: &str,
         max_concurrent_lists: usize,
-        max_depth: Option<usize>,
         cache: Option<&dyn DirCache>,
         on_dir: F,
     ) -> impl Future<Output = Result<DirMetadata>> + Send
@@ -104,13 +97,6 @@ pub trait Backend: Sync {
         F: FnMut(String, DirMetadata) -> Fut + Send,
         Fut: Future<Output = Result<()>> + Send,
     {
-        crate::estimate::walk_tree_stream(
-            self,
-            root,
-            max_concurrent_lists,
-            max_depth,
-            cache,
-            on_dir,
-        )
+        crate::estimate::walk_tree_stream(self, root, max_concurrent_lists, cache, on_dir)
     }
 }

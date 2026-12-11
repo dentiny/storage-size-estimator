@@ -7,9 +7,7 @@ use opendal::services::Memory;
 use super::timestamp_layer::TimestampLayer;
 use super::*;
 use crate::test_utils::{expected, meta, meta_with_times};
-use crate::{
-    DEFAULT_MAX_CONCURRENT_LISTS, estimate, estimate_stream, estimate_with_max_depth,
-};
+use crate::{DEFAULT_MAX_CONCURRENT_LISTS, estimate, estimate_stream};
 
 async fn backend(objects: &[(&str, usize)]) -> ObjectStorageBackend {
     let op = Operator::new(Memory::default()).unwrap();
@@ -29,23 +27,14 @@ async fn nested_objects_roll_up() {
         ("foobar/y", 2),
     ])
     .await;
-    let run = |d| estimate_with_max_depth(&b, b.root(), DEFAULT_MAX_CONCURRENT_LISTS, d);
     assert_eq!(
-        run(None).await.unwrap(),
+        estimate(&b, b.root(), DEFAULT_MAX_CONCURRENT_LISTS)
+            .await
+            .unwrap(),
         expected(&[
             ("", meta(126, 5)),
             ("a", meta(120, 2)),
             ("a/b", meta(100, 1)),
-            ("foo", meta(1, 1)),
-            ("foobar", meta(2, 1)),
-        ])
-    );
-    assert_eq!(run(Some(0)).await.unwrap(), expected(&[("", meta(126, 5))]));
-    assert_eq!(
-        run(Some(1)).await.unwrap(),
-        expected(&[
-            ("", meta(126, 5)),
-            ("a", meta(120, 2)),
             ("foo", meta(1, 1)),
             ("foobar", meta(2, 1)),
         ])
@@ -96,26 +85,14 @@ async fn aggregates_earliest_created_and_latest_modified() {
     }
     let b = ObjectStorageBackend::new(op);
 
-    let run = |d| estimate_with_max_depth(&b, b.root(), DEFAULT_MAX_CONCURRENT_LISTS, d);
-
     assert_eq!(
-        run(None).await.unwrap(),
+        estimate(&b, b.root(), DEFAULT_MAX_CONCURRENT_LISTS)
+            .await
+            .unwrap(),
         expected(&[
             ("", meta_with_times(135, 5, Some(10), Some(120))),
             ("a", meta_with_times(125, 3, Some(10), Some(90))),
             ("a/b", meta_with_times(120, 2, Some(10), Some(40))),
-            ("other", meta_with_times(7, 1, Some(120), Some(120))),
-        ])
-    );
-    assert_eq!(
-        run(Some(0)).await.unwrap(),
-        expected(&[("", meta_with_times(135, 5, Some(10), Some(120)))])
-    );
-    assert_eq!(
-        run(Some(1)).await.unwrap(),
-        expected(&[
-            ("", meta_with_times(135, 5, Some(10), Some(120))),
-            ("a", meta_with_times(125, 3, Some(10), Some(90))),
             ("other", meta_with_times(7, 1, Some(120), Some(120))),
         ])
     );
@@ -136,7 +113,7 @@ async fn estimate_stream_emits_bottom_up_and_handles_shared_prefix_siblings() {
 
     let mut order = Vec::new();
     let mut seen = HashMap::new();
-    let root_meta = estimate_stream(&b, b.root(), 2, None, None, |key, m| {
+    let root_meta = estimate_stream(&b, b.root(), 2, None, |key, m| {
         order.push(key.clone());
         seen.insert(key, m);
         std::future::ready(Ok(()))
@@ -172,7 +149,7 @@ async fn estimate_stream_emits_bottom_up_and_handles_shared_prefix_siblings() {
 #[tokio::test]
 async fn estimate_stream_stops_early_on_callback_error() {
     let b = backend(&[("a/b/f", 10), ("c/f", 20)]).await;
-    let err = estimate_stream(&b, b.root(), 1, None, None, |key, _| {
+    let err = estimate_stream(&b, b.root(), 1, None, |key, _| {
         let res = if key == "a/b" {
             Err(Error::callback("stop"))
         } else {

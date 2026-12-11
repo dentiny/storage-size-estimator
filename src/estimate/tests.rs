@@ -31,23 +31,15 @@ async fn nested_dirs_roll_up_to_all_ancestors() {
         ("/data/a/c", listing(&[], meta(7, 1))),
         ("/data/empty", listing(&[], meta(0, 0))),
     ]));
-    let run = |d| estimate_with_max_depth(&backend, "/data", DEFAULT_MAX_CONCURRENT_LISTS, d);
     assert_eq!(
-        run(None).await.unwrap(),
+        estimate(&backend, "/data", DEFAULT_MAX_CONCURRENT_LISTS)
+            .await
+            .unwrap(),
         expected(&[
             ("", meta(131, 6)),
             ("a", meta(130, 4)),
             ("a/b", meta(120, 2)),
             ("a/c", meta(7, 1)),
-            ("empty", meta(0, 0)),
-        ])
-    );
-    assert_eq!(run(Some(0)).await.unwrap(), expected(&[("", meta(131, 6))]));
-    assert_eq!(
-        run(Some(1)).await.unwrap(),
-        expected(&[
-            ("", meta(131, 6)),
-            ("a", meta(130, 4)),
             ("empty", meta(0, 0)),
         ])
     );
@@ -119,26 +111,14 @@ async fn timestamps_roll_up_from_descendants() {
         ("/data/empty", listing(&[], meta(0, 0))),
     ]));
 
-    let run = |d| estimate_with_max_depth(&backend, "/data", DEFAULT_MAX_CONCURRENT_LISTS, d);
-
     assert_eq!(
-        run(None).await.unwrap(),
+        estimate(&backend, "/data", DEFAULT_MAX_CONCURRENT_LISTS)
+            .await
+            .unwrap(),
         expected(&[
             ("", meta_with_times(6, 3, Some(10), Some(100))),
             ("a", meta_with_times(5, 2, Some(10), Some(100))),
             ("a/b", meta_with_times(3, 1, Some(10), Some(100))),
-            ("empty", meta(0, 0)),
-        ])
-    );
-    assert_eq!(
-        run(Some(0)).await.unwrap(),
-        expected(&[("", meta_with_times(6, 3, Some(10), Some(100)))])
-    );
-    assert_eq!(
-        run(Some(1)).await.unwrap(),
-        expected(&[
-            ("", meta_with_times(6, 3, Some(10), Some(100))),
-            ("a", meta_with_times(5, 2, Some(10), Some(100))),
             ("empty", meta(0, 0)),
         ])
     );
@@ -176,25 +156,14 @@ async fn own_dir_timestamps_take_precedence_over_descendants() {
         ),
     ]));
 
-    let run = |d| estimate_with_max_depth(&backend, "/data", DEFAULT_MAX_CONCURRENT_LISTS, d);
-
     assert_eq!(
-        run(None).await.unwrap(),
+        estimate(&backend, "/data", DEFAULT_MAX_CONCURRENT_LISTS)
+            .await
+            .unwrap(),
         expected(&[
             ("", meta_with_times(6, 3, Some(50), Some(60))),
             ("a", meta_with_times(5, 2, Some(70), Some(80))),
             ("a/b", meta_with_times(3, 1, Some(90), Some(100))),
-        ])
-    );
-    assert_eq!(
-        run(Some(0)).await.unwrap(),
-        expected(&[("", meta_with_times(6, 3, Some(50), Some(60)))])
-    );
-    assert_eq!(
-        run(Some(1)).await.unwrap(),
-        expected(&[
-            ("", meta_with_times(6, 3, Some(50), Some(60))),
-            ("a", meta_with_times(5, 2, Some(70), Some(80))),
         ])
     );
 }
@@ -281,32 +250,10 @@ async fn cache_prunes_unchanged_subtrees_and_rescans_changed_ones() {
     );
 
     // Unchanged tree: root hits cache immediately, zero list_dir calls.
-    let cached_all = estimate_with_cache(
-        &initial,
-        "/data",
-        DEFAULT_MAX_CONCURRENT_LISTS,
-        None,
-        &first,
-    )
-    .await
-    .unwrap();
+    let cached_all = estimate_with_cache(&initial, "/data", DEFAULT_MAX_CONCURRENT_LISTS, &first)
+        .await
+        .unwrap();
     assert_eq!(cached_all, first);
-    assert!(initial.take_listed().is_empty());
-
-    // Respects max_depth when returning cached descendants.
-    let cached_depth1 = estimate_with_cache(
-        &initial,
-        "/data",
-        DEFAULT_MAX_CONCURRENT_LISTS,
-        Some(1),
-        &first,
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        cached_depth1,
-        expected(&[("", first[""]), ("a", first["a"]), ("c", first["c"])])
-    );
     assert!(initial.take_listed().is_empty());
 
     // Mutate `/data` and `/data/c`, leaving `/data/a` (and `/data/a/b`) unchanged.
@@ -317,15 +264,9 @@ async fn cache_prunes_unchanged_subtrees_and_rescans_changed_ones() {
     c.modified_at = Some(ts(401));
     let updated = TrackingBackend::new(updated_entries);
 
-    let second = estimate_with_cache(
-        &updated,
-        "/data",
-        DEFAULT_MAX_CONCURRENT_LISTS,
-        None,
-        &first,
-    )
-    .await
-    .unwrap();
+    let second = estimate_with_cache(&updated, "/data", DEFAULT_MAX_CONCURRENT_LISTS, &first)
+        .await
+        .unwrap();
     // Only `/data` and `/data/c` were listed; `/data/a` and `/data/a/b` were pruned.
     assert_eq!(updated.take_listed(), vec!["/data", "/data/c"]);
     assert_eq!(
@@ -336,22 +277,6 @@ async fn cache_prunes_unchanged_subtrees_and_rescans_changed_ones() {
             ("a/b", meta_with_times(30, 1, Some(30), Some(300))),
             ("c", meta_with_times(44, 2, Some(40), Some(401))),
         ])
-    );
-
-    // Also works with max_depth = Some(0) when deeper dirs hit the cache.
-    let top_only = estimate_with_cache(
-        &updated,
-        "/data",
-        DEFAULT_MAX_CONCURRENT_LISTS,
-        Some(0),
-        &first,
-    )
-    .await
-    .unwrap();
-    assert_eq!(updated.take_listed(), vec!["/data", "/data/c"]);
-    assert_eq!(
-        top_only,
-        expected(&[("", meta_with_times(77, 5, Some(10), Some(101)))])
     );
 }
 
@@ -367,7 +292,7 @@ async fn estimate_stream_emits_bottom_up_and_returns_root_meta() {
 
     let mut order = Vec::new();
     let mut seen = HashMap::new();
-    let root_meta = estimate_stream(&backend, "/data", 1, None, None, |key, m| {
+    let root_meta = estimate_stream(&backend, "/data", 1, None, |key, m| {
         order.push(key.clone());
         seen.insert(key, m);
         std::future::ready(Ok(()))
@@ -403,7 +328,7 @@ async fn estimate_stream_stops_early_on_callback_error() {
         ("/data/b/c", listing(&[], meta(4, 1))),
     ]));
 
-    let err = estimate_stream(&backend, "/data", 1, None, None, |key, _| {
+    let err = estimate_stream(&backend, "/data", 1, None, |key, _| {
         let res = if key == "a" {
             Err(crate::Error::callback("stop"))
         } else {
@@ -426,7 +351,6 @@ fn estimate_stream_is_send() {
         &CountingBackend::default(),
         "/",
         1,
-        None,
         None,
         |_, _| std::future::ready(Ok(())),
     ));
