@@ -4,7 +4,8 @@
 [![docs.rs](https://img.shields.io/docsrs/storage-size-estimator)](https://docs.rs/storage-size-estimator)
 
 Recursively lists a directory, on the local filesystem or on object storage,
-and reports the total size and file count of every directory under it.
+and reports the total size, file count, and timestamps of every directory under
+it.
 
 ## Usage
 
@@ -76,6 +77,18 @@ On the local filesystem (Unix only):
 
 On object storage, directories are `/`-delimited prefixes and every object is
 counted.
+
+### Timestamps
+
+`DirMetadata` also reports optional `created_at` and `modified_at` timestamps
+(`Option<SystemTime>`):
+
+- **Local filesystem**: `created_at` and `modified_at` come from the directory's
+  own filesystem metadata (`created()` is `None` if unsupported by the
+  filesystem).
+- **Object storage**: `created_at` is the earliest `last_modified` timestamp
+  among all objects under the prefix, and `modified_at` is the latest (`None`
+  if the prefix has no objects or the service does not report timestamps).
 
 ## Concurrency
 

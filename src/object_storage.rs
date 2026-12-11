@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::time::SystemTime;
 
 use futures::TryStreamExt;
 use futures::stream::{self, StreamExt};
@@ -6,11 +7,21 @@ use opendal::{Entry, Operator};
 
 use crate::{Backend, DirMetadata, Error, Listing, Result};
 
-fn add_file(map: &mut HashMap<String, DirMetadata>, key: &str, size: u64) {
-    if let Some(m) = map.get_mut(key) {
-        m.add_file(size);
+#[derive(Clone, Copy)]
+struct EntryInfo {
+    size: u64,
+    last_modified: Option<SystemTime>,
+}
+
+fn add_file(dirs: &mut HashMap<String, DirMetadata>, key: &str, info: EntryInfo) {
+    if let Some(m) = dirs.get_mut(key) {
+        m.add_file_with_times(info.size, info.last_modified, info.last_modified);
     } else {
-        map.entry(key.to_owned()).or_default().add_file(size);
+        dirs.entry(key.to_owned()).or_default().add_file_with_times(
+            info.size,
+            info.last_modified,
+            info.last_modified,
+        );
     }
 }
 
@@ -60,13 +71,21 @@ impl ObjectStorageBackend {
         }
     }
 
-    /// Services like S3 report the size when listing; others only report it on stat.
-    async fn entry_size(&self, entry: &Entry) -> Result<u64> {
+    /// Services like S3 report size and last-modified time when listing;
+    /// others only report them on stat.
+    async fn entry_info(&self, entry: &Entry) -> Result<EntryInfo> {
         let meta = entry.metadata();
         if meta.is_file() {
-            Ok(meta.content_length())
+            Ok(EntryInfo {
+                size: meta.content_length(),
+                last_modified: meta.last_modified().map(SystemTime::from),
+            })
         } else {
-            Ok(self.operator.stat(entry.path()).await?.content_length())
+            let meta = self.operator.stat(entry.path()).await?;
+            Ok(EntryInfo {
+                size: meta.content_length(),
+                last_modified: meta.last_modified().map(SystemTime::from),
+            })
         }
     }
 
@@ -100,10 +119,10 @@ impl ObjectStorageBackend {
                 continue;
             }
 
-            let size = self.entry_size(&entry).await?;
-            add_file(&mut map, "", size);
+            let info = self.entry_info(&entry).await?;
+            add_file(&mut map, /*key=*/ "", info);
             for (idx, _) in rel.match_indices('/').take(max_depth.unwrap_or(usize::MAX)) {
-                add_file(&mut map, &rel[..idx], size);
+                add_file(&mut map, &rel[..idx], info);
             }
         }
         Ok(map)
@@ -128,7 +147,12 @@ impl Backend for ObjectStorageBackend {
                     entry.path().trim_end_matches('/')
                 ));
             } else {
-                listing.files.add_file(self.entry_size(&entry).await?);
+                let info = self.entry_info(&entry).await?;
+                listing.files.add_file_with_times(
+                    info.size,
+                    info.last_modified,
+                    info.last_modified,
+                );
             }
         }
         Ok(listing)
@@ -180,10 +204,14 @@ impl Backend for ObjectStorageBackend {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use opendal::raw::Timestamp;
     use opendal::services::Memory;
 
     use super::*;
     use crate::test_utils::{expected, meta};
+    use crate::timestamp_layer::TimestampLayer;
     use crate::{DEFAULT_MAX_CONCURRENT_LISTS, estimate, estimate_with_max_depth};
 
     async fn backend(objects: &[(&str, usize)]) -> ObjectStorageBackend {
@@ -247,5 +275,69 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, Error::PathOutsideRoot { path, .. } if path == outside));
+    }
+
+    fn ts(secs: i64) -> Timestamp {
+        Timestamp::from_second(secs).unwrap()
+    }
+
+    fn st(secs: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    fn meta_t(size: u64, count: u64, created: u64, modified: u64) -> DirMetadata {
+        DirMetadata {
+            total_size: size,
+            file_count: count,
+            created_at: Some(st(created)),
+            modified_at: Some(st(modified)),
+        }
+    }
+
+    #[tokio::test]
+    async fn aggregates_earliest_created_and_latest_modified() {
+        let objects = [
+            ("top.txt", 3usize, 50i64),
+            ("a/b/c.parquet", 100, 10),
+            ("a/b/d.parquet", 20, 40),
+            ("a/e.parquet", 5, 90),
+            ("other/f.parquet", 7, 120),
+        ];
+        let times: HashMap<String, Timestamp> = objects
+            .iter()
+            .map(|(p, _, s)| ((*p).to_owned(), ts(*s)))
+            .collect();
+
+        let op = Operator::new(Memory::default())
+            .unwrap()
+            .layer(TimestampLayer::new(times));
+        for (path, size, _) in objects {
+            op.write(path, vec![0u8; size]).await.unwrap();
+        }
+        let b = ObjectStorageBackend::new(op);
+
+        let run = |d| estimate_with_max_depth(&b, b.root(), DEFAULT_MAX_CONCURRENT_LISTS, d);
+
+        assert_eq!(
+            run(None).await.unwrap(),
+            expected(&[
+                ("", meta_t(135, 5, 10, 120)),
+                ("a", meta_t(125, 3, 10, 90)),
+                ("a/b", meta_t(120, 2, 10, 40)),
+                ("other", meta_t(7, 1, 120, 120)),
+            ])
+        );
+        assert_eq!(
+            run(Some(0)).await.unwrap(),
+            expected(&[("", meta_t(135, 5, 10, 120))])
+        );
+        assert_eq!(
+            run(Some(1)).await.unwrap(),
+            expected(&[
+                ("", meta_t(135, 5, 10, 120)),
+                ("a", meta_t(125, 3, 10, 90)),
+                ("other", meta_t(7, 1, 120, 120)),
+            ])
+        );
     }
 }
