@@ -24,8 +24,11 @@ pub trait DirCache: Sync {
     /// Returns cached descendant entries strictly under `prefix` (or all
     /// non-root entries when `prefix` is `""`), filtered to `max_depth`.
     ///
-    /// Called when `prefix` hits the cache so that the returned map still
-    /// includes its cached descendants when `max_depth` retains them.
+    /// Called when `prefix` hits the cache so that the returned map or stream
+    /// still includes its cached descendants when `max_depth` retains them.
+    /// Implementations should return entries in bottom-up order (children
+    /// before parents) to preserve [`estimate_stream`](crate::estimate_stream)'s
+    /// ordering guarantee.
     fn descendants(&self, _prefix: &str, _max_depth: Option<usize>) -> Vec<(String, DirMetadata)> {
         Vec::new()
     }
@@ -47,7 +50,8 @@ impl<S: BuildHasher + Sync> DirCache for HashMap<String, DirMetadata, S> {
     }
 
     fn descendants(&self, prefix: &str, max_depth: Option<usize>) -> Vec<(String, DirMetadata)> {
-        self.iter()
+        let mut entries: Vec<(String, DirMetadata)> = self
+            .iter()
             .filter(|(k, _)| {
                 let is_descendant = if prefix.is_empty() {
                     !k.is_empty()
@@ -62,6 +66,52 @@ impl<S: BuildHasher + Sync> DirCache for HashMap<String, DirMetadata, S> {
                 max_depth.is_none_or(|d| depth <= d)
             })
             .map(|(k, &v)| (k.clone(), v))
-            .collect()
+            .collect();
+        // Sort longest paths first so children always precede their parents.
+        entries.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+        entries
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_utils::{expected, meta};
+
+    #[test]
+    fn hashmap_descendants_are_ordered_bottom_up() {
+        let cache = expected(&[
+            ("", meta(10, 4)),
+            ("a", meta(8, 3)),
+            ("a/b", meta(5, 2)),
+            ("a/b/c", meta(3, 1)),
+            ("a/d", meta(2, 1)),
+            ("other", meta(1, 1)),
+        ]);
+
+        let under_root: Vec<String> = cache
+            .descendants("", None)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        let pos = |k: &str| under_root.iter().position(|x| x == k).unwrap();
+        more_asserts::assert_lt!(pos("a/b/c"), pos("a/b"));
+        more_asserts::assert_lt!(pos("a/b"), pos("a"));
+        more_asserts::assert_lt!(pos("a/d"), pos("a"));
+        assert!(!under_root.iter().any(|k| k.is_empty()));
+
+        let under_a: Vec<String> = cache
+            .descendants("a", None)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(under_a, vec!["a/b/c", "a/b", "a/d"]);
+
+        let depth2: Vec<String> = cache
+            .descendants("a", Some(2))
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(depth2, vec!["a/b", "a/d"]);
     }
 }
