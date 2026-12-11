@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use opendal::Operator;
 use opendal::raw::Timestamp;
@@ -7,7 +6,7 @@ use opendal::services::Memory;
 
 use super::timestamp_layer::TimestampLayer;
 use super::*;
-use crate::test_utils::{expected, meta};
+use crate::test_utils::{expected, meta, meta_with_times};
 use crate::{
     DEFAULT_MAX_CONCURRENT_LISTS, estimate, estimate_stream, estimate_with_max_depth,
 };
@@ -75,23 +74,6 @@ async fn path_outside_root_is_an_error() {
     assert!(matches!(err, Error::PathOutsideRoot { path, .. } if path == outside));
 }
 
-fn ts(secs: i64) -> Timestamp {
-    Timestamp::from_second(secs).unwrap()
-}
-
-fn st(secs: u64) -> SystemTime {
-    UNIX_EPOCH + Duration::from_secs(secs)
-}
-
-fn meta_t(size: u64, count: u64, created: u64, modified: u64) -> DirMetadata {
-    DirMetadata {
-        total_size: size,
-        file_count: count,
-        created_at: Some(st(created)),
-        modified_at: Some(st(modified)),
-    }
-}
-
 #[tokio::test]
 async fn aggregates_earliest_created_and_latest_modified() {
     let objects = [
@@ -103,7 +85,7 @@ async fn aggregates_earliest_created_and_latest_modified() {
     ];
     let times: HashMap<String, Timestamp> = objects
         .iter()
-        .map(|(p, _, s)| ((*p).to_owned(), ts(*s)))
+        .map(|(p, _, s)| ((*p).to_owned(), Timestamp::from_second(*s).unwrap()))
         .collect();
 
     let op = Operator::new(Memory::default())
@@ -119,22 +101,22 @@ async fn aggregates_earliest_created_and_latest_modified() {
     assert_eq!(
         run(None).await.unwrap(),
         expected(&[
-            ("", meta_t(135, 5, 10, 120)),
-            ("a", meta_t(125, 3, 10, 90)),
-            ("a/b", meta_t(120, 2, 10, 40)),
-            ("other", meta_t(7, 1, 120, 120)),
+            ("", meta_with_times(135, 5, Some(10), Some(120))),
+            ("a", meta_with_times(125, 3, Some(10), Some(90))),
+            ("a/b", meta_with_times(120, 2, Some(10), Some(40))),
+            ("other", meta_with_times(7, 1, Some(120), Some(120))),
         ])
     );
     assert_eq!(
         run(Some(0)).await.unwrap(),
-        expected(&[("", meta_t(135, 5, 10, 120))])
+        expected(&[("", meta_with_times(135, 5, Some(10), Some(120)))])
     );
     assert_eq!(
         run(Some(1)).await.unwrap(),
         expected(&[
-            ("", meta_t(135, 5, 10, 120)),
-            ("a", meta_t(125, 3, 10, 90)),
-            ("other", meta_t(7, 1, 120, 120)),
+            ("", meta_with_times(135, 5, Some(10), Some(120))),
+            ("a", meta_with_times(125, 3, Some(10), Some(90))),
+            ("other", meta_with_times(7, 1, Some(120), Some(120))),
         ])
     );
 }

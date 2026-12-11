@@ -145,27 +145,3 @@ where
 
     Ok(state.root_meta.unwrap_or_default())
 }
-
-/// Generic bounded-concurrency iterative tree walker used by [`Backend::estimate_tree`].
-pub(crate) async fn walk_tree<B: Backend>(
-    backend: &B,
-    root: &str,
-    max_concurrent_lists: usize,
-    max_depth: Option<usize>,
-    cache: Option<&dyn DirCache>,
-) -> Result<HashMap<String, DirMetadata>> {
-    let mut result = HashMap::new();
-    walk_tree_stream(
-        backend,
-        root,
-        max_concurrent_lists,
-        max_depth,
-        cache,
-        |key, meta| {
-            result.insert(key, meta);
-            std::future::ready(Ok(()))
-        },
-    )
-    .await?;
-    Ok(result)
-}

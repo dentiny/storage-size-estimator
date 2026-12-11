@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::future::Future;
 
 use futures::TryStreamExt;
@@ -80,47 +80,12 @@ impl Backend for ObjectStorageBackend {
                     entry.path().trim_end_matches('/')
                 ));
             } else {
-                let info = entry_info(&self.operator, &entry).await?;
-                listing.files.add_file_with_times(
-                    info.size,
-                    info.last_modified,
-                    info.last_modified,
-                );
+                entry_info(&self.operator, &entry)
+                    .await?
+                    .add_to(&mut listing.files);
             }
         }
         Ok(listing)
-    }
-
-    async fn estimate_tree(
-        &self,
-        root: &str,
-        max_concurrent_lists: usize,
-        max_depth: Option<usize>,
-    ) -> Result<HashMap<String, DirMetadata>> {
-        let mut result = HashMap::new();
-        self.estimate_tree_stream(
-            root,
-            max_concurrent_lists,
-            max_depth,
-            None,
-            |key, meta| {
-                result.insert(key, meta);
-                std::future::ready(Ok(()))
-            },
-        )
-        .await?;
-        Ok(result)
-    }
-
-    async fn estimate_tree_with_cache(
-        &self,
-        root: &str,
-        max_concurrent_lists: usize,
-        max_depth: Option<usize>,
-        _cache: Option<&dyn DirCache>,
-    ) -> Result<HashMap<String, DirMetadata>> {
-        self.estimate_tree(root, max_concurrent_lists, max_depth)
-            .await
     }
 
     /// Two-phase streaming estimator for object storage:

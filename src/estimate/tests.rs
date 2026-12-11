@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 use super::*;
 use crate::Listing;
-use crate::test_utils::{expected, meta};
+use crate::test_utils::{expected, meta, meta_with_times, ts};
 
 struct FakeBackend(HashMap<&'static str, Listing>);
 
@@ -96,24 +96,6 @@ async fn lists_at_most_max_concurrent_dirs_at_once() {
 fn estimate_is_send() {
     fn assert_send(_: impl Send) {}
     assert_send(estimate(&CountingBackend::default(), "/", 1));
-}
-
-fn ts(secs: u64) -> SystemTime {
-    UNIX_EPOCH + Duration::from_secs(secs)
-}
-
-fn meta_with_times(
-    total_size: u64,
-    file_count: u64,
-    created_at: Option<u64>,
-    modified_at: Option<u64>,
-) -> DirMetadata {
-    DirMetadata {
-        total_size,
-        file_count,
-        created_at: created_at.map(ts),
-        modified_at: modified_at.map(ts),
-    }
 }
 
 #[tokio::test]
@@ -250,7 +232,7 @@ impl Backend for TrackingBackend {
 
 #[tokio::test]
 async fn cache_prunes_unchanged_subtrees_and_rescans_changed_ones() {
-    let initial = TrackingBackend::new(HashMap::from([
+    let entries = HashMap::from([
         (
             "/data",
             Listing {
@@ -287,7 +269,8 @@ async fn cache_prunes_unchanged_subtrees_and_rescans_changed_ones() {
                 modified_at: Some(ts(400)),
             },
         ),
-    ]));
+    ]);
+    let initial = TrackingBackend::new(entries.clone());
 
     let first = estimate(&initial, "/data", DEFAULT_MAX_CONCURRENT_LISTS)
         .await
@@ -327,44 +310,12 @@ async fn cache_prunes_unchanged_subtrees_and_rescans_changed_ones() {
     assert!(initial.take_listed().is_empty());
 
     // Mutate `/data` and `/data/c`, leaving `/data/a` (and `/data/a/b`) unchanged.
-    let updated = TrackingBackend::new(HashMap::from([
-        (
-            "/data",
-            Listing {
-                subdirs: vec!["/data/a".to_owned(), "/data/c".to_owned()],
-                files: meta(1, 1),
-                created_at: Some(ts(10)),
-                modified_at: Some(ts(101)),
-            },
-        ),
-        (
-            "/data/a",
-            Listing {
-                subdirs: vec!["/data/a/b".to_owned()],
-                files: meta(2, 1),
-                created_at: Some(ts(20)),
-                modified_at: Some(ts(200)),
-            },
-        ),
-        (
-            "/data/a/b",
-            Listing {
-                subdirs: Vec::new(),
-                files: meta(30, 1),
-                created_at: Some(ts(30)),
-                modified_at: Some(ts(300)),
-            },
-        ),
-        (
-            "/data/c",
-            Listing {
-                subdirs: Vec::new(),
-                files: meta(44, 2),
-                created_at: Some(ts(40)),
-                modified_at: Some(ts(401)),
-            },
-        ),
-    ]));
+    let mut updated_entries = entries;
+    updated_entries.get_mut("/data").unwrap().modified_at = Some(ts(101));
+    let c = updated_entries.get_mut("/data/c").unwrap();
+    c.files = meta(44, 2);
+    c.modified_at = Some(ts(401));
+    let updated = TrackingBackend::new(updated_entries);
 
     let second = estimate_with_cache(
         &updated,
