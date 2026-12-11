@@ -47,17 +47,6 @@ struct DirNode {
     own_modified_at: Option<SystemTime>,
 }
 
-impl DirNode {
-    fn apply_own_timestamps(&mut self) {
-        if let Some(t) = self.own_created_at {
-            self.meta.created_at = Some(t);
-        }
-        if let Some(t) = self.own_modified_at {
-            self.meta.modified_at = Some(t);
-        }
-    }
-}
-
 /// Generic bounded-concurrency iterative tree walker used by [`Backend::estimate_tree`].
 ///
 /// Uses a DFS stack and keeps at most `max_concurrent_lists` futures in flight
@@ -128,13 +117,18 @@ pub(crate) async fn walk_tree<B: Backend>(
 
     // Bottom-up roll-up: every child is pushed after its parent (`parent < child`).
     for i in (1..nodes.len()).rev() {
-        nodes[i].apply_own_timestamps();
         let (parent, meta) = (nodes[i].parent, nodes[i].meta);
         nodes[parent].meta += meta;
     }
-    nodes[0].apply_own_timestamps();
 
-    Ok(nodes.into_iter().map(|n| (n.key, n.meta)).collect())
+    Ok(nodes
+        .into_iter()
+        .map(|mut n| {
+            n.meta.created_at = n.own_created_at.or(n.meta.created_at);
+            n.meta.modified_at = n.own_modified_at.or(n.meta.modified_at);
+            (n.key, n.meta)
+        })
+        .collect())
 }
 
 #[cfg(test)]
