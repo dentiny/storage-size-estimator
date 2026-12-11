@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::time::SystemTime;
 
-use crate::{DirMetadata, Result};
+use crate::{DirCache, DirMetadata, Result};
 
 /// Direct contents of a listed directory.
 #[derive(Debug, Clone, Default)]
@@ -30,6 +30,17 @@ pub trait Backend: Sync {
     /// should ignore (e.g. hidden files or symlinks).
     fn list_dir(&self, dir: &str) -> impl Future<Output = Result<Listing>> + Send;
 
+    /// Returns the directory's current modification timestamp without listing
+    /// its contents, if the backend can query it cheaply (e.g. `stat` on a
+    /// local filesystem).
+    ///
+    /// Used by [`estimate_with_cache`](fn@crate::estimate_with_cache) to skip
+    /// listing directories whose `modified_at` matches the cache. Backends
+    /// returning `Ok(None)` never prune via the cache.
+    fn dir_modified_at(&self, _dir: &str) -> impl Future<Output = Result<Option<SystemTime>>> + Send {
+        async { Ok(None) }
+    }
+
     /// Estimates `root` recursively, returning metadata for directories up to
     /// `max_depth` (`None` returns every directory; `Some(0)` returns only
     /// `""`).
@@ -45,6 +56,21 @@ pub trait Backend: Sync {
     where
         Self: Sized,
     {
-        crate::estimate::walk_tree(self, root, max_concurrent_lists, max_depth)
+        crate::estimate::walk_tree(self, root, max_concurrent_lists, max_depth, None)
+    }
+
+    /// Like [`estimate_tree`](Self::estimate_tree), but accepts an optional
+    /// [`DirCache`] for `modified_at`-based incremental subtree pruning.
+    fn estimate_tree_with_cache(
+        &self,
+        root: &str,
+        max_concurrent_lists: usize,
+        max_depth: Option<usize>,
+        cache: Option<&dyn DirCache>,
+    ) -> impl Future<Output = Result<HashMap<String, DirMetadata>>> + Send
+    where
+        Self: Sized,
+    {
+        crate::estimate::walk_tree(self, root, max_concurrent_lists, max_depth, cache)
     }
 }

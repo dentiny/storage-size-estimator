@@ -3,7 +3,7 @@ use std::time::SystemTime;
 
 use futures::stream::{FuturesUnordered, StreamExt};
 
-use crate::{Backend, DirMetadata, Result};
+use crate::{Backend, DirCache, DirMetadata, Listing, Result};
 
 /// A reasonable `max_concurrent_lists` for [`estimate`](fn@estimate).
 pub const DEFAULT_MAX_CONCURRENT_LISTS: usize = 64;
@@ -39,12 +39,41 @@ pub async fn estimate_with_max_depth(
         .await
 }
 
+/// Like [`estimate_with_max_depth`], but uses `cache` to skip listing
+/// directories whose current `modified_at` matches the cached entry.
+///
+/// See [`DirCache`] for details and POSIX `mtime` caveats.
+pub async fn estimate_with_cache(
+    backend: &impl Backend,
+    root: &str,
+    max_concurrent_lists: usize,
+    max_depth: Option<usize>,
+    cache: &impl DirCache,
+) -> Result<HashMap<String, DirMetadata>> {
+    backend
+        .estimate_tree_with_cache(root, max_concurrent_lists.max(1), max_depth, Some(cache))
+        .await
+}
+
 struct DirNode {
     parent: usize,
     key: String,
     meta: DirMetadata,
     own_created_at: Option<SystemTime>,
     own_modified_at: Option<SystemTime>,
+}
+
+enum VisitOutcome {
+    Cached(DirMetadata),
+    Listed(Listing),
+}
+
+fn join_key(parent_key: &str, name: &str) -> String {
+    if parent_key.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{parent_key}/{name}")
+    }
 }
 
 /// Generic bounded-concurrency iterative tree walker used by [`Backend::estimate_tree`].
@@ -57,6 +86,7 @@ pub(crate) async fn walk_tree<B: Backend>(
     root: &str,
     max_concurrent_lists: usize,
     max_depth: Option<usize>,
+    cache: Option<&dyn DirCache>,
 ) -> Result<HashMap<String, DirMetadata>> {
     let max_conc = max_concurrent_lists.max(1);
     let mut nodes = vec![DirNode {
@@ -66,51 +96,79 @@ pub(crate) async fn walk_tree<B: Backend>(
         own_created_at: None,
         own_modified_at: None,
     }];
-    // Pending `(target_idx, depth, path)` to list. Subdirectories deeper than
-    // `max_depth` reuse their nearest retained ancestor's `target_idx` so
+    // Pending `(target_idx, depth, key, path)` to visit. Subdirectories deeper
+    // than `max_depth` reuse their nearest retained ancestor's `target_idx` so
     // `nodes` stays O(1) when `max_depth == Some(0)`.
-    let mut stack = vec![(0, 0, root.to_owned())];
+    let mut stack = vec![(0, 0, String::new(), root.to_owned())];
     let mut in_flight = FuturesUnordered::new();
+    let mut cached_descendants = Vec::new();
 
     loop {
         while in_flight.len() < max_conc {
-            let Some((target_idx, depth, path)) = stack.pop() else {
+            let Some((target_idx, depth, key, path)) = stack.pop() else {
                 break;
             };
-            in_flight.push(async move { (target_idx, depth, backend.list_dir(&path).await) });
+            in_flight.push(async move {
+                if let Some(cache) = cache
+                    && let Some(cached) = cache.get(&key)
+                    && cached.modified_at.is_some()
+                    && backend.dir_modified_at(&path).await? == cached.modified_at
+                {
+                    return Result::Ok((target_idx, depth, key, VisitOutcome::Cached(cached)));
+                }
+                let listing = backend.list_dir(&path).await?;
+                Result::Ok((target_idx, depth, key, VisitOutcome::Listed(listing)))
+            });
         }
-        let Some((target_idx, depth, res)) = in_flight.next().await else {
+        let Some(res) = in_flight.next().await else {
             break;
         };
-        let listing = res?;
-        nodes[target_idx].meta += listing.files;
-        if max_depth.is_none_or(|d| depth <= d) {
-            nodes[target_idx].own_created_at = listing.created_at;
-            nodes[target_idx].own_modified_at = listing.modified_at;
-        }
+        let (target_idx, depth, key, outcome) = res?;
+        let within_depth = max_depth.is_none_or(|d| depth <= d);
 
-        let child_depth = depth + 1;
-        if max_depth.is_none_or(|d| child_depth <= d) {
-            let parent_key = nodes[target_idx].key.clone();
-            for subdir in listing.subdirs {
-                let name = subdir.rsplit('/').next().unwrap_or_default();
-                let key = if parent_key.is_empty() {
-                    name.to_owned()
-                } else {
-                    format!("{parent_key}/{name}")
-                };
-                stack.push((nodes.len(), child_depth, subdir));
-                nodes.push(DirNode {
-                    parent: target_idx,
-                    key,
-                    meta: DirMetadata::default(),
-                    own_created_at: None,
-                    own_modified_at: None,
-                });
+        match outcome {
+            VisitOutcome::Cached(cached) => {
+                nodes[target_idx].meta += cached;
+                if within_depth {
+                    nodes[target_idx].own_created_at = cached.created_at;
+                    nodes[target_idx].own_modified_at = cached.modified_at;
+                    if let Some(cache) = cache {
+                        cached_descendants.extend(cache.descendants(&key, max_depth));
+                    }
+                }
             }
-        } else {
-            for subdir in listing.subdirs {
-                stack.push((target_idx, child_depth, subdir));
+            VisitOutcome::Listed(listing) => {
+                nodes[target_idx].meta += listing.files;
+                if within_depth {
+                    nodes[target_idx].own_created_at = listing.created_at;
+                    nodes[target_idx].own_modified_at = listing.modified_at;
+                }
+
+                let child_depth = depth + 1;
+                if max_depth.is_none_or(|d| child_depth <= d) {
+                    for subdir in listing.subdirs {
+                        let name = subdir.rsplit('/').next().unwrap_or_default();
+                        let child_key = join_key(&key, name);
+                        stack.push((nodes.len(), child_depth, child_key.clone(), subdir));
+                        nodes.push(DirNode {
+                            parent: target_idx,
+                            key: child_key,
+                            meta: DirMetadata::default(),
+                            own_created_at: None,
+                            own_modified_at: None,
+                        });
+                    }
+                } else {
+                    for subdir in listing.subdirs {
+                        let child_key = if cache.is_some() {
+                            let name = subdir.rsplit('/').next().unwrap_or_default();
+                            join_key(&key, name)
+                        } else {
+                            String::new()
+                        };
+                        stack.push((target_idx, child_depth, child_key, subdir));
+                    }
+                }
             }
         }
     }
@@ -121,14 +179,16 @@ pub(crate) async fn walk_tree<B: Backend>(
         nodes[parent].meta += meta;
     }
 
-    Ok(nodes
+    let mut result: HashMap<String, DirMetadata> = nodes
         .into_iter()
         .map(|mut n| {
             n.meta.created_at = n.own_created_at.or(n.meta.created_at);
             n.meta.modified_at = n.own_modified_at.or(n.meta.modified_at);
             (n.key, n.meta)
         })
-        .collect())
+        .collect();
+    result.extend(cached_descendants);
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -347,6 +407,197 @@ mod tests {
                 ("", meta_with_times(6, 3, Some(50), Some(60))),
                 ("a", meta_with_times(5, 2, Some(70), Some(80))),
             ])
+        );
+    }
+
+    struct TrackingBackend {
+        entries: HashMap<&'static str, Listing>,
+        listed: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl TrackingBackend {
+        fn new(entries: HashMap<&'static str, Listing>) -> Self {
+            Self {
+                entries,
+                listed: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn take_listed(&self) -> Vec<String> {
+            let mut v = std::mem::take(&mut *self.listed.lock().unwrap());
+            v.sort();
+            v
+        }
+    }
+
+    impl Backend for TrackingBackend {
+        async fn dir_modified_at(&self, dir: &str) -> Result<Option<SystemTime>> {
+            Ok(self.entries[dir].modified_at)
+        }
+
+        async fn list_dir(&self, dir: &str) -> Result<Listing> {
+            self.listed.lock().unwrap().push(dir.to_owned());
+            Ok(self.entries[dir].clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn cache_prunes_unchanged_subtrees_and_rescans_changed_ones() {
+        let initial = TrackingBackend::new(HashMap::from([
+            (
+                "/data",
+                Listing {
+                    subdirs: vec!["/data/a".to_owned(), "/data/c".to_owned()],
+                    files: meta(1, 1),
+                    created_at: Some(ts(10)),
+                    modified_at: Some(ts(100)),
+                },
+            ),
+            (
+                "/data/a",
+                Listing {
+                    subdirs: vec!["/data/a/b".to_owned()],
+                    files: meta(2, 1),
+                    created_at: Some(ts(20)),
+                    modified_at: Some(ts(200)),
+                },
+            ),
+            (
+                "/data/a/b",
+                Listing {
+                    subdirs: Vec::new(),
+                    files: meta(30, 1),
+                    created_at: Some(ts(30)),
+                    modified_at: Some(ts(300)),
+                },
+            ),
+            (
+                "/data/c",
+                Listing {
+                    subdirs: Vec::new(),
+                    files: meta(4, 1),
+                    created_at: Some(ts(40)),
+                    modified_at: Some(ts(400)),
+                },
+            ),
+        ]));
+
+        let first = estimate(&initial, "/data", DEFAULT_MAX_CONCURRENT_LISTS)
+            .await
+            .unwrap();
+        assert_eq!(
+            initial.take_listed(),
+            vec!["/data", "/data/a", "/data/a/b", "/data/c"]
+        );
+
+        // Unchanged tree: root hits cache immediately, zero list_dir calls.
+        let cached_all = estimate_with_cache(
+            &initial,
+            "/data",
+            DEFAULT_MAX_CONCURRENT_LISTS,
+            None,
+            &first,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cached_all, first);
+        assert!(initial.take_listed().is_empty());
+
+        // Respects max_depth when returning cached descendants.
+        let cached_depth1 = estimate_with_cache(
+            &initial,
+            "/data",
+            DEFAULT_MAX_CONCURRENT_LISTS,
+            Some(1),
+            &first,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            cached_depth1,
+            expected(&[
+                ("", first[""]),
+                ("a", first["a"]),
+                ("c", first["c"]),
+            ])
+        );
+        assert!(initial.take_listed().is_empty());
+
+        // Mutate `/data` and `/data/c`, leaving `/data/a` (and `/data/a/b`) unchanged.
+        let updated = TrackingBackend::new(HashMap::from([
+            (
+                "/data",
+                Listing {
+                    subdirs: vec!["/data/a".to_owned(), "/data/c".to_owned()],
+                    files: meta(1, 1),
+                    created_at: Some(ts(10)),
+                    modified_at: Some(ts(101)),
+                },
+            ),
+            (
+                "/data/a",
+                Listing {
+                    subdirs: vec!["/data/a/b".to_owned()],
+                    files: meta(2, 1),
+                    created_at: Some(ts(20)),
+                    modified_at: Some(ts(200)),
+                },
+            ),
+            (
+                "/data/a/b",
+                Listing {
+                    subdirs: Vec::new(),
+                    files: meta(30, 1),
+                    created_at: Some(ts(30)),
+                    modified_at: Some(ts(300)),
+                },
+            ),
+            (
+                "/data/c",
+                Listing {
+                    subdirs: Vec::new(),
+                    files: meta(44, 2),
+                    created_at: Some(ts(40)),
+                    modified_at: Some(ts(401)),
+                },
+            ),
+        ]));
+
+        let second = estimate_with_cache(
+            &updated,
+            "/data",
+            DEFAULT_MAX_CONCURRENT_LISTS,
+            None,
+            &first,
+        )
+        .await
+        .unwrap();
+        // Only `/data` and `/data/c` were listed; `/data/a` and `/data/a/b` were pruned.
+        assert_eq!(updated.take_listed(), vec!["/data", "/data/c"]);
+        assert_eq!(
+            second,
+            expected(&[
+                ("", meta_with_times(77, 5, Some(10), Some(101))),
+                ("a", meta_with_times(32, 2, Some(20), Some(200))),
+                ("a/b", meta_with_times(30, 1, Some(30), Some(300))),
+                ("c", meta_with_times(44, 2, Some(40), Some(401))),
+            ])
+        );
+
+        // Also works with max_depth = Some(0) when deeper dirs hit the cache.
+        let top_only = estimate_with_cache(
+            &updated,
+            "/data",
+            DEFAULT_MAX_CONCURRENT_LISTS,
+            Some(0),
+            &first,
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated.take_listed(), vec!["/data", "/data/c"]);
+        assert_eq!(
+            top_only,
+            expected(&[("", meta_with_times(77, 5, Some(10), Some(101)))])
         );
     }
 }

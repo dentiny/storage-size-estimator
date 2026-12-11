@@ -96,6 +96,33 @@ Sibling directories are listed concurrently, with at most
 `max_concurrent_lists` listings in flight at once. Lower it if the storage
 throttles requests, e.g. S3 rate limits.
 
+## Incremental caching (`mtime` pruning)
+
+For local filesystems / NFS where directory `mtime` changes whenever direct
+entries are added or removed, pass a previous estimate (or any custom
+`DirCache` implementation, e.g. backed by DuckDB/SQLite) to
+`estimate_with_cache` to skip unchanged subtrees:
+
+```rust
+use storage_size_estimator::{
+    DEFAULT_MAX_CONCURRENT_LISTS, LocalBackend, estimate, estimate_with_cache,
+};
+
+let prev = estimate(&LocalBackend::new(), "/data", DEFAULT_MAX_CONCURRENT_LISTS).await?;
+let next = estimate_with_cache(
+    &LocalBackend::new(),
+    "/data",
+    DEFAULT_MAX_CONCURRENT_LISTS,
+    None,
+    &prev,
+).await?;
+```
+
+Note that POSIX directory `mtime` only updates when direct entries are added,
+removed, or renamed (not when existing file contents or nested subdirectories
+are modified), so use this optimization only when that heuristic fits your
+workload.
+
 ## Other storages
 
 Implement the `Backend` trait, which lists one directory at a time, and pass
