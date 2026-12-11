@@ -1,9 +1,11 @@
 use std::collections::HashSet;
+use std::fmt;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
+use crate::backend::EntryFilter;
 use crate::error::{io_error, path_to_string};
 use crate::{Backend, Listing, Result};
 
@@ -12,14 +14,27 @@ mod tests;
 
 /// Lists a local filesystem.
 ///
-/// Skips hidden entries (names starting with `.`, along with everything
-/// under a hidden directory), symlinks (never followed), and anything that is
-/// neither a regular file nor a directory. A file with several hard links is
-/// counted once, under the first of its paths that gets listed.
-#[derive(Debug, Default)]
+/// By default, skips hidden entries (names starting with `.`, along with
+/// everything under a hidden directory); use [`with_filter`](Self::with_filter)
+/// to customize which entries are included. Symlinks (never followed) and
+/// anything that is neither a regular file nor a directory are always skipped.
+/// A file with several hard links is counted once, under the first of its paths
+/// that gets listed.
+#[derive(Default)]
 pub struct LocalBackend {
     /// Every file with several hard links counted so far, keyed by `(dev, ino)`.
     seen_files: Arc<Mutex<HashSet<(u64, u64)>>>,
+    /// Optional predicate deciding whether to include a directory entry.
+    /// `None` uses the default filter (skip names starting with `.`).
+    filter: Option<EntryFilter>,
+}
+
+impl fmt::Debug for LocalBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LocalBackend")
+            .field("has_custom_filter", &self.filter.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl LocalBackend {
@@ -29,9 +44,25 @@ impl LocalBackend {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Sets a custom predicate deciding whether a directory entry should be
+    /// included (`true` = include, `false` = skip), receiving the entry's full
+    /// path.
+    ///
+    /// Replaces the default filter (which skips entries whose name starts with
+    /// `.`). Symlinks and special files are always skipped regardless of the
+    /// filter.
+    pub fn with_filter(mut self, filter: impl Fn(&str) -> bool + Send + Sync + 'static) -> Self {
+        self.filter = Some(Arc::new(filter));
+        self
+    }
 }
 
-fn list_dir_sync(dir: &str, seen_files: &Mutex<HashSet<(u64, u64)>>) -> Result<Listing> {
+fn list_dir_sync(
+    dir: &str,
+    seen_files: &Mutex<HashSet<(u64, u64)>>,
+    filter: Option<&EntryFilter>,
+) -> Result<Listing> {
     let dir_meta = fs::metadata(dir).map_err(io_error(dir))?;
     let mut listing = Listing {
         created_at: dir_meta.created().ok(),
@@ -42,10 +73,14 @@ fn list_dir_sync(dir: &str, seen_files: &Mutex<HashSet<(u64, u64)>>) -> Result<L
 
     for entry in fs::read_dir(dir).map_err(io_error(dir))? {
         let entry = entry.map_err(io_error(dir))?;
-        if entry.file_name().as_encoded_bytes().starts_with(b".") {
+        let path = entry.path();
+        let included = match filter {
+            Some(f) => path.to_str().is_some_and(|s| f(s)),
+            None => !entry.file_name().as_encoded_bytes().starts_with(b"."),
+        };
+        if !included {
             continue;
         }
-        let path = entry.path();
         // `DirEntry::file_type` uses `d_type` when available (no extra syscall)
         // and never follows symlinks.
         let file_type = entry.file_type().map_err(io_error(&path))?;
@@ -86,7 +121,8 @@ impl Backend for LocalBackend {
     async fn list_dir(&self, dir: &str) -> Result<Listing> {
         let dir = dir.to_owned();
         let seen_files = Arc::clone(&self.seen_files);
-        tokio::task::spawn_blocking(move || list_dir_sync(&dir, &seen_files))
+        let filter = self.filter.clone();
+        tokio::task::spawn_blocking(move || list_dir_sync(&dir, &seen_files, filter.as_ref()))
             .await
             .expect("blocking task panicked")
     }
