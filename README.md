@@ -113,7 +113,6 @@ let next = estimate_with_cache(
     &LocalBackend::new(),
     "/data",
     DEFAULT_MAX_CONCURRENT_LISTS,
-    None,
     &prev,
 ).await?;
 ```
@@ -137,7 +136,6 @@ let root_meta = estimate_stream(
     &LocalBackend::new(),
     "/data",
     DEFAULT_MAX_CONCURRENT_LISTS,
-    None,
     None,
     |dir, meta| async move {
         println!("{dir:?}: {} bytes", meta.total_size);
