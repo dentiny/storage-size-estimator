@@ -11,7 +11,7 @@ it.
 
 ```toml
 [dependencies]
-storage-size-estimator = "0.2"
+storage-size-estimator = "0.3"
 ```
 
 ### Local filesystem
