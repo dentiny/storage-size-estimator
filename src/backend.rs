@@ -1,8 +1,12 @@
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use crate::{DirCache, DirMetadata, Result};
+
+/// Shared predicate type used by backends to filter entries by full path/URL.
+pub(crate) type EntryFilter = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// Direct contents of a listed directory.
 #[derive(Debug, Clone, Default)]
@@ -37,7 +41,10 @@ pub trait Backend: Sync {
     /// Used by [`estimate_with_cache`](fn@crate::estimate_with_cache) to skip
     /// listing directories whose `modified_at` matches the cache. Backends
     /// returning `Ok(None)` never prune via the cache.
-    fn dir_modified_at(&self, _dir: &str) -> impl Future<Output = Result<Option<SystemTime>>> + Send {
+    fn dir_modified_at(
+        &self,
+        _dir: &str,
+    ) -> impl Future<Output = Result<Option<SystemTime>>> + Send {
         async { Ok(None) }
     }
 
@@ -74,16 +81,10 @@ pub trait Backend: Sync {
     {
         async move {
             let mut result = HashMap::new();
-            self.estimate_tree_stream(
-                root,
-                max_concurrent_lists,
-                max_depth,
-                cache,
-                |key, meta| {
-                    result.insert(key, meta);
-                    std::future::ready(Ok(()))
-                },
-            )
+            self.estimate_tree_stream(root, max_concurrent_lists, max_depth, cache, |key, meta| {
+                result.insert(key, meta);
+                std::future::ready(Ok(()))
+            })
             .await?;
             Ok(result)
         }

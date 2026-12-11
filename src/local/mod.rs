@@ -2,17 +2,15 @@ use std::collections::HashSet;
 use std::fmt;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
+use crate::backend::EntryFilter;
 use crate::error::{io_error, path_to_string};
 use crate::{Backend, Listing, Result};
 
 #[cfg(test)]
 mod tests;
-
-type EntryFilter = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
 
 /// Lists a local filesystem.
 ///
@@ -48,15 +46,13 @@ impl LocalBackend {
     }
 
     /// Sets a custom predicate deciding whether a directory entry should be
-    /// included (`true` = include, `false` = skip).
+    /// included (`true` = include, `false` = skip), receiving the entry's full
+    /// path.
     ///
     /// Replaces the default filter (which skips entries whose name starts with
     /// `.`). Symlinks and special files are always skipped regardless of the
     /// filter.
-    pub fn with_filter(
-        mut self,
-        filter: impl Fn(&Path) -> bool + Send + Sync + 'static,
-    ) -> Self {
+    pub fn with_filter(mut self, filter: impl Fn(&str) -> bool + Send + Sync + 'static) -> Self {
         self.filter = Some(Arc::new(filter));
         self
     }
@@ -79,7 +75,7 @@ fn list_dir_sync(
         let entry = entry.map_err(io_error(dir))?;
         let path = entry.path();
         let included = match filter {
-            Some(f) => f(&path),
+            Some(f) => path.to_str().is_some_and(|s| f(s)),
             None => !entry.file_name().as_encoded_bytes().starts_with(b"."),
         };
         if !included {

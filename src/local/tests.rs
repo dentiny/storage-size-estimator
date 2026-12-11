@@ -168,15 +168,16 @@ async fn custom_filter_can_include_hidden_and_exclude_specific_paths() {
         ("a/internal.duckdb", 5),
     ]);
     let root = tmp.path().to_path_buf();
-    let root_for_filter = root.clone();
-    let backend = LocalBackend::new().with_filter(move |path| {
-        !(path.parent() == Some(root_for_filter.as_path())
-            && path.file_name().and_then(|n| n.to_str()) == Some("internal.duckdb"))
-    });
+    let excluded = root.join("internal.duckdb").to_str().unwrap().to_owned();
+    let backend = LocalBackend::new().with_filter(move |path| path != excluded);
 
-    let dirs = estimate(&backend, root.to_str().unwrap(), DEFAULT_MAX_CONCURRENT_LISTS)
-        .await
-        .unwrap();
+    let dirs = estimate(
+        &backend,
+        root.to_str().unwrap(),
+        DEFAULT_MAX_CONCURRENT_LISTS,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         dirs,
         expected(&[
