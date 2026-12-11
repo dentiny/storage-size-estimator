@@ -8,8 +8,6 @@ pub mod metadata;
 pub mod object_storage;
 #[cfg(test)]
 mod test_utils;
-#[cfg(test)]
-mod timestamp_layer;
 
 pub use backend::{Backend, Listing};
 pub use cache::DirCache;
