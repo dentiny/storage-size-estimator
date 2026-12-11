@@ -46,7 +46,8 @@ pub trait Backend: Sync {
     /// `""`).
     ///
     /// Backends that support faster recursive listing (such as S3
-    /// `ListObjectsV2` without a delimiter) can override this method.
+    /// `ListObjectsV2` without a delimiter) can override
+    /// [`estimate_tree_stream`](Self::estimate_tree_stream) instead.
     fn estimate_tree(
         &self,
         root: &str,
@@ -56,7 +57,7 @@ pub trait Backend: Sync {
     where
         Self: Sized,
     {
-        crate::estimate::walk_tree(self, root, max_concurrent_lists, max_depth, None)
+        self.estimate_tree_with_cache(root, max_concurrent_lists, max_depth, None)
     }
 
     /// Like [`estimate_tree`](Self::estimate_tree), but accepts an optional
@@ -71,7 +72,21 @@ pub trait Backend: Sync {
     where
         Self: Sized,
     {
-        crate::estimate::walk_tree(self, root, max_concurrent_lists, max_depth, cache)
+        async move {
+            let mut result = HashMap::new();
+            self.estimate_tree_stream(
+                root,
+                max_concurrent_lists,
+                max_depth,
+                cache,
+                |key, meta| {
+                    result.insert(key, meta);
+                    std::future::ready(Ok(()))
+                },
+            )
+            .await?;
+            Ok(result)
+        }
     }
 
     /// Streams each directory's final [`DirMetadata`] to `on_dir` as soon as

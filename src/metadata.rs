@@ -71,13 +71,8 @@ impl AddAssign for DirMetadata {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, UNIX_EPOCH};
-
     use super::*;
-
-    fn ts(secs: u64) -> SystemTime {
-        UNIX_EPOCH + Duration::from_secs(secs)
-    }
+    use crate::test_utils::ts;
 
     #[test]
     fn add_file_with_times_tracks_min_created_and_max_modified() {

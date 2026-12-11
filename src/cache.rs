@@ -13,9 +13,10 @@ use crate::DirMetadata;
 ///
 /// On POSIX filesystems a directory's `mtime` only changes when direct entries
 /// are added, removed, or renamed; modifying existing file contents or nested
-/// subdirectories does not update ancestor `mtime`. Only enable this
-/// optimization when that heuristic is acceptable (for example, append-only or
-/// immutable dataset/checkpoint trees).
+/// subdirectories does not update ancestor `mtime`. Additionally, cross-directory
+/// hard-link deduplication only spans directories actually listed in the current
+/// run. Only enable this optimization when those heuristics are acceptable (for
+/// example, append-only or immutable dataset/checkpoint trees).
 pub trait DirCache: Sync {
     /// Returns the previously cached metadata for `key` (a `/`-separated path
     /// relative to the estimate root, or `""` for the root itself).
