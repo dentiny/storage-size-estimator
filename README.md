@@ -28,7 +28,7 @@ for (dir, meta) in &dirs {
 ### S3
 
 Object storage goes through [OpenDAL](https://opendal.apache.org/), so add
-`opendal = { version = "0.60", features = ["services-s3"] }` to build the
+`opendal = { version = "0.59", features = ["services-s3"] }` to build the
 operator. Credentials are loaded from the usual AWS environment variables and
 config files.
 
