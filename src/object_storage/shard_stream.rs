@@ -4,7 +4,18 @@ use std::time::SystemTime;
 use futures::TryStreamExt;
 use opendal::{Entry, Lister, Operator};
 
+use crate::backend::EntryFilter;
 use crate::{DirMetadata, Result};
+
+pub(super) fn passes_filter(filter: &EntryFilter, url: &str, base_len: usize) -> bool {
+    let rel = &url[base_len..];
+    for (idx, _) in rel.match_indices('/') {
+        if idx > 0 && !filter(&url[..base_len + idx]) {
+            return false;
+        }
+    }
+    filter(url)
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct EntryInfo {
@@ -58,8 +69,10 @@ fn ancestor_prefixes(dir_path: &str) -> impl Iterator<Item = &str> {
 /// listing moves past their prefix, keeping memory O(directory depth).
 pub(super) struct ShardStream {
     operator: Operator,
+    root_url: String,
     root_prefix: String,
     lister: Lister,
+    filter: Option<EntryFilter>,
     /// Active nested `(key, meta)` stack; each entry is a strict prefix of the
     /// next.
     stack: Vec<(String, DirMetadata)>,
@@ -74,9 +87,11 @@ pub(super) struct ShardStream {
 impl ShardStream {
     async fn open(
         operator: Operator,
+        root_url: String,
         root_prefix: String,
         shard_prefix: &str,
         shard_key: String,
+        filter: Option<EntryFilter>,
     ) -> Result<Self> {
         let lister = operator.lister_with(shard_prefix).recursive(true).await?;
         let mut stack = Vec::new();
@@ -85,8 +100,10 @@ impl ShardStream {
         }
         Ok(Self {
             operator,
+            root_url,
             root_prefix,
             lister,
+            filter,
             stack,
             ready: VecDeque::new(),
             shard_total: DirMetadata::default(),
@@ -135,6 +152,20 @@ impl ShardStream {
                         continue;
                     };
 
+                    if let Some(filter) = &self.filter {
+                        let url =
+                            format!("{}/{}", self.root_url, entry.path().trim_end_matches('/'));
+                        let base_len = self.root_url.len()
+                            + if self.root_prefix.is_empty() {
+                                0
+                            } else {
+                                1 + self.root_prefix.trim_end_matches('/').len()
+                            };
+                        if !passes_filter(filter, &url, base_len) {
+                            continue;
+                        }
+                    }
+
                     if entry.metadata().is_dir() {
                         let dir_path = rel.trim_end_matches('/');
                         if !dir_path.is_empty() {
@@ -166,9 +197,11 @@ impl ShardStream {
 pub(super) enum ShardTask {
     Open {
         operator: Operator,
+        root_url: String,
         root_prefix: String,
         shard_prefix: String,
         shard_key: String,
+        filter: Option<EntryFilter>,
     },
     Next(ShardStream),
 }
@@ -179,10 +212,22 @@ pub(super) async fn poll_shard(
     let mut shard = match task {
         ShardTask::Open {
             operator,
+            root_url,
             root_prefix,
             shard_prefix,
             shard_key,
-        } => ShardStream::open(operator, root_prefix, &shard_prefix, shard_key).await?,
+            filter,
+        } => {
+            ShardStream::open(
+                operator,
+                root_url,
+                root_prefix,
+                &shard_prefix,
+                shard_key,
+                filter,
+            )
+            .await?
+        }
         ShardTask::Next(shard) => shard,
     };
     let item = shard.next_completed().await?;

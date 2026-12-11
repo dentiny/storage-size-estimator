@@ -1,10 +1,13 @@
 use std::collections::VecDeque;
+use std::fmt;
 use std::future::Future;
+use std::sync::Arc;
 
 use futures::TryStreamExt;
 use futures::stream::{FuturesUnordered, StreamExt};
 use opendal::Operator;
 
+use crate::backend::EntryFilter;
 use crate::{Backend, DirCache, DirMetadata, Error, Listing, Result};
 
 mod shard_stream;
@@ -19,12 +22,23 @@ use shard_stream::{ShardTask, entry_info, poll_shard};
 ///
 /// Directories are `/`-delimited prefixes. Paths are URLs under
 /// [`root`](Self::root), e.g. `s3://bucket/warehouse/a`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ObjectStorageBackend {
     operator: Operator,
     /// `{scheme}://{name}{operator root}` without a trailing `/`, e.g.
     /// `s3://bucket`.
     root: String,
+    /// Optional predicate deciding whether an entry (by full URL) is included.
+    filter: Option<EntryFilter>,
+}
+
+impl fmt::Debug for ObjectStorageBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ObjectStorageBackend")
+            .field("root", &self.root)
+            .field("has_custom_filter", &self.filter.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl ObjectStorageBackend {
@@ -37,7 +51,19 @@ impl ObjectStorageBackend {
             info.name(),
             info.root().trim_end_matches('/')
         );
-        Self { operator, root }
+        Self {
+            operator,
+            root,
+            filter: None,
+        }
+    }
+
+    /// Sets a custom predicate deciding whether an object or prefix should be
+    /// included (`true` = include, `false` = skip), receiving the entry's full
+    /// URL (e.g. `s3://bucket/warehouse/a/file.parquet`).
+    pub fn with_filter(mut self, filter: impl Fn(&str) -> bool + Send + Sync + 'static) -> Self {
+        self.filter = Some(Arc::new(filter));
+        self
     }
 
     /// URL of the operator's root, e.g. `s3://bucket`. Directories passed to
@@ -72,6 +98,12 @@ impl Backend for ObjectStorageBackend {
             // object.
             if entry.path() == operator_dir {
                 continue;
+            }
+            if let Some(filter) = &self.filter {
+                let url = format!("{}/{}", self.root, entry.path().trim_end_matches('/'));
+                if !filter(&url) {
+                    continue;
+                }
             }
             if entry.metadata().is_dir() {
                 listing.subdirs.push(format!(
@@ -130,9 +162,11 @@ impl Backend for ObjectStorageBackend {
                 };
                 in_flight.push(poll_shard(ShardTask::Open {
                     operator: self.operator.clone(),
+                    root_url: self.root.clone(),
                     root_prefix: root_prefix.clone(),
                     shard_prefix,
                     shard_key,
+                    filter: self.filter.clone(),
                 }));
             }
 

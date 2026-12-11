@@ -123,6 +123,35 @@ async fn estimate_with_cache_reuses_unchanged_dirs_and_detects_new_entries() {
 }
 
 #[tokio::test]
+async fn custom_filter_can_include_hidden_and_exclude_specific_paths() {
+    let tmp = tree(&[
+        (".hidden/f.txt", 12),
+        ("a/b.txt", 20),
+        ("internal.duckdb", 999),
+        ("a/internal.duckdb", 5),
+    ]);
+    let root = tmp.path().to_path_buf();
+    let excluded = root.join("internal.duckdb").to_str().unwrap().to_owned();
+    let backend = LocalBackend::new().with_filter(move |path| path != excluded);
+
+    let dirs = estimate(
+        &backend,
+        root.to_str().unwrap(),
+        DEFAULT_MAX_CONCURRENT_LISTS,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        dirs,
+        expected(&[
+            ("", dir_meta(&root, 37, 3)),
+            (".hidden", dir_meta(&root.join(".hidden"), 12, 1)),
+            ("a", dir_meta(&root.join("a"), 25, 2)),
+        ])
+    );
+}
+
+#[tokio::test]
 async fn missing_root_is_an_error() {
     let tmp = TempDir::new().unwrap();
     let missing = tmp.path().join("missing");

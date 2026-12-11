@@ -1,8 +1,12 @@
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use crate::{DirCache, DirMetadata, Result};
+
+/// Shared predicate type used by backends to filter entries by full path/URL.
+pub(crate) type EntryFilter = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// Direct contents of a listed directory.
 #[derive(Debug, Clone, Default)]

@@ -147,6 +147,27 @@ async fn estimate_stream_emits_bottom_up_and_handles_shared_prefix_siblings() {
 }
 
 #[tokio::test]
+async fn custom_filter_excludes_matching_objects_and_prefixes() {
+    let b = backend(&[
+        ("a/keep.parquet", 100),
+        ("a/skip.tmp", 999),
+        ("a/skip_dir/nested.parquet", 400),
+        ("skip_dir/x.parquet", 500),
+        ("top.tmp", 888),
+        ("top.parquet", 7),
+    ])
+    .await
+    .with_filter(|url| !url.ends_with(".tmp") && !url.ends_with("/skip_dir"));
+
+    assert_eq!(
+        estimate(&b, b.root(), DEFAULT_MAX_CONCURRENT_LISTS)
+            .await
+            .unwrap(),
+        expected(&[("", meta(107, 2)), ("a", meta(100, 1))])
+    );
+}
+
+#[tokio::test]
 async fn estimate_stream_stops_early_on_callback_error() {
     let b = backend(&[("a/b/f", 10), ("c/f", 20)]).await;
     let err = estimate_stream(&b, b.root(), 1, None, |key, _| {
