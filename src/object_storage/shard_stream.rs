@@ -12,22 +12,26 @@ pub(super) struct EntryInfo {
     pub(super) last_modified: Option<SystemTime>,
 }
 
+impl EntryInfo {
+    pub(super) fn add_to(self, meta: &mut DirMetadata) {
+        meta.add_file_with_times(self.size, self.last_modified, self.last_modified);
+    }
+}
+
 /// Services like S3 report size and last-modified time when listing;
 /// others only report them on stat.
 pub(super) async fn entry_info(operator: &Operator, entry: &Entry) -> Result<EntryInfo> {
-    let meta = entry.metadata();
-    if meta.is_file() {
-        Ok(EntryInfo {
-            size: meta.content_length(),
-            last_modified: meta.last_modified().map(SystemTime::from),
-        })
+    let owned;
+    let meta = if entry.metadata().is_file() {
+        entry.metadata()
     } else {
-        let meta = operator.stat(entry.path()).await?;
-        Ok(EntryInfo {
-            size: meta.content_length(),
-            last_modified: meta.last_modified().map(SystemTime::from),
-        })
-    }
+        owned = operator.stat(entry.path()).await?;
+        &owned
+    };
+    Ok(EntryInfo {
+        size: meta.content_length(),
+        last_modified: meta.last_modified().map(SystemTime::from),
+    })
 }
 
 /// Returns whether `dir_path` is equal to or nested under `prefix`.
@@ -148,17 +152,9 @@ impl ShardStream {
                     self.advance_stack(dir_path);
 
                     let info = entry_info(&self.operator, &entry).await?;
-                    self.shard_total.add_file_with_times(
-                        info.size,
-                        info.last_modified,
-                        info.last_modified,
-                    );
+                    info.add_to(&mut self.shard_total);
                     if let Some((_, top_meta)) = self.stack.last_mut() {
-                        top_meta.add_file_with_times(
-                            info.size,
-                            info.last_modified,
-                            info.last_modified,
-                        );
+                        info.add_to(top_meta);
                     }
                 }
                 None => {

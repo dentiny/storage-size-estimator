@@ -23,17 +23,13 @@ pub struct DirMetadata {
     pub modified_at: Option<SystemTime>,
 }
 
-fn merge_min(a: Option<SystemTime>, b: Option<SystemTime>) -> Option<SystemTime> {
+fn merge_opt(
+    a: Option<SystemTime>,
+    b: Option<SystemTime>,
+    f: fn(SystemTime, SystemTime) -> SystemTime,
+) -> Option<SystemTime> {
     match (a, b) {
-        (Some(x), Some(y)) => Some(x.min(y)),
-        (Some(x), None) | (None, Some(x)) => Some(x),
-        (None, None) => None,
-    }
-}
-
-fn merge_max(a: Option<SystemTime>, b: Option<SystemTime>) -> Option<SystemTime> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(x.max(y)),
+        (Some(x), Some(y)) => Some(f(x, y)),
         (Some(x), None) | (None, Some(x)) => Some(x),
         (None, None) => None,
     }
@@ -55,8 +51,8 @@ impl DirMetadata {
         modified_at: Option<SystemTime>,
     ) {
         self.add_file(size);
-        self.created_at = merge_min(self.created_at, created_at);
-        self.modified_at = merge_max(self.modified_at, modified_at);
+        self.created_at = merge_opt(self.created_at, created_at, Ord::min);
+        self.modified_at = merge_opt(self.modified_at, modified_at, Ord::max);
     }
 }
 
@@ -64,8 +60,8 @@ impl AddAssign for DirMetadata {
     fn add_assign(&mut self, rhs: Self) {
         self.total_size += rhs.total_size;
         self.file_count += rhs.file_count;
-        self.created_at = merge_min(self.created_at, rhs.created_at);
-        self.modified_at = merge_max(self.modified_at, rhs.modified_at);
+        self.created_at = merge_opt(self.created_at, rhs.created_at, Ord::min);
+        self.modified_at = merge_opt(self.modified_at, rhs.modified_at, Ord::max);
     }
 }
 

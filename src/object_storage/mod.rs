@@ -80,12 +80,9 @@ impl Backend for ObjectStorageBackend {
                     entry.path().trim_end_matches('/')
                 ));
             } else {
-                let info = entry_info(&self.operator, &entry).await?;
-                listing.files.add_file_with_times(
-                    info.size,
-                    info.last_modified,
-                    info.last_modified,
-                );
+                entry_info(&self.operator, &entry)
+                    .await?
+                    .add_to(&mut listing.files);
             }
         }
         Ok(listing)
