@@ -42,6 +42,8 @@ pub(crate) fn meta_from_sizes_with_times(
     let mut m = meta_from_sizes(sizes);
     m.created_at = created_at.map(ts);
     m.modified_at = modified_at.map(ts);
+    m.oldest_file_modified_at = created_at.map(ts);
+    m.latest_file_modified_at = modified_at.map(ts);
     m
 }
 

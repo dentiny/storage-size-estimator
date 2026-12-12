@@ -44,6 +44,12 @@ pub struct DirMetadata {
     /// object storage this is the latest modification timestamp among all
     /// objects under the directory.
     pub modified_at: Option<SystemTime>,
+    /// Earliest last-modification timestamp among all files under the
+    /// directory recursively, if available.
+    pub oldest_file_modified_at: Option<SystemTime>,
+    /// Latest last-modification timestamp among all files under the
+    /// directory recursively, if available.
+    pub latest_file_modified_at: Option<SystemTime>,
     /// Internal KLL sketch tracking the recursive file size distribution.
     /// Lazily allocated on the first recorded file so empty directories incur
     /// no heap allocation.
@@ -56,6 +62,8 @@ impl PartialEq for DirMetadata {
             && self.file_count == other.file_count
             && self.created_at == other.created_at
             && self.modified_at == other.modified_at
+            && self.oldest_file_modified_at == other.oldest_file_modified_at
+            && self.latest_file_modified_at == other.latest_file_modified_at
             && self.size_percentiles() == other.size_percentiles()
     }
 }
@@ -87,7 +95,9 @@ impl DirMetadata {
 
     /// Records a single file with optional creation and modification
     /// timestamps, updating `total_size`, `file_count`, the file size
-    /// distribution, `created_at` (earliest), and `modified_at` (latest).
+    /// distribution, `created_at` (earliest), `modified_at` (latest),
+    /// `oldest_file_modified_at` (earliest), and `latest_file_modified_at`
+    /// (latest).
     pub fn add_file_with_times(
         &mut self,
         size: u64,
@@ -97,6 +107,10 @@ impl DirMetadata {
         self.add_file(size);
         self.created_at = merge_opt(self.created_at, created_at, Ord::min);
         self.modified_at = merge_opt(self.modified_at, modified_at, Ord::max);
+        self.oldest_file_modified_at =
+            merge_opt(self.oldest_file_modified_at, modified_at, Ord::min);
+        self.latest_file_modified_at =
+            merge_opt(self.latest_file_modified_at, modified_at, Ord::max);
     }
 
     /// Returns P50, P75, P90, P99, and P100 file sizes (in bytes) across all
@@ -162,6 +176,16 @@ impl AddAssign<&Self> for DirMetadata {
         self.file_count += rhs.file_count;
         self.created_at = merge_opt(self.created_at, rhs.created_at, Ord::min);
         self.modified_at = merge_opt(self.modified_at, rhs.modified_at, Ord::max);
+        self.oldest_file_modified_at = merge_opt(
+            self.oldest_file_modified_at,
+            rhs.oldest_file_modified_at,
+            Ord::min,
+        );
+        self.latest_file_modified_at = merge_opt(
+            self.latest_file_modified_at,
+            rhs.latest_file_modified_at,
+            Ord::max,
+        );
         if let Some(rhs_sketch) = &rhs.size_sketch {
             match &mut self.size_sketch {
                 Some(lhs_sketch) => lhs_sketch.merge(rhs_sketch),
@@ -177,6 +201,16 @@ impl AddAssign for DirMetadata {
         self.file_count += rhs.file_count;
         self.created_at = merge_opt(self.created_at, rhs.created_at, Ord::min);
         self.modified_at = merge_opt(self.modified_at, rhs.modified_at, Ord::max);
+        self.oldest_file_modified_at = merge_opt(
+            self.oldest_file_modified_at,
+            rhs.oldest_file_modified_at,
+            Ord::min,
+        );
+        self.latest_file_modified_at = merge_opt(
+            self.latest_file_modified_at,
+            rhs.latest_file_modified_at,
+            Ord::max,
+        );
         if let Some(rhs_sketch) = rhs.size_sketch {
             match &mut self.size_sketch {
                 Some(lhs_sketch) => lhs_sketch.merge(&rhs_sketch),
@@ -203,6 +237,8 @@ mod tests {
         assert_eq!(m.file_count, 4);
         assert_eq!(m.created_at, Some(ts(100)));
         assert_eq!(m.modified_at, Some(ts(400)));
+        assert_eq!(m.oldest_file_modified_at, Some(ts(250)));
+        assert_eq!(m.latest_file_modified_at, Some(ts(400)));
         assert_eq!(m.p100(), Some(10));
     }
 
@@ -213,6 +249,8 @@ mod tests {
             file_count: 1,
             created_at: Some(ts(200)),
             modified_at: Some(ts(300)),
+            oldest_file_modified_at: Some(ts(250)),
+            latest_file_modified_at: Some(ts(300)),
             size_sketch: None,
         };
         let b = DirMetadata {
@@ -220,6 +258,8 @@ mod tests {
             file_count: 2,
             created_at: Some(ts(100)),
             modified_at: Some(ts(500)),
+            oldest_file_modified_at: Some(ts(150)),
+            latest_file_modified_at: Some(ts(450)),
             size_sketch: None,
         };
         a += b.clone();
@@ -227,17 +267,23 @@ mod tests {
         assert_eq!(a.file_count, 3);
         assert_eq!(a.created_at, Some(ts(100)));
         assert_eq!(a.modified_at, Some(ts(500)));
+        assert_eq!(a.oldest_file_modified_at, Some(ts(150)));
+        assert_eq!(a.latest_file_modified_at, Some(ts(450)));
 
         // Merging None does not clobber existing timestamps.
         a += DirMetadata::default();
         assert_eq!(a.created_at, Some(ts(100)));
         assert_eq!(a.modified_at, Some(ts(500)));
+        assert_eq!(a.oldest_file_modified_at, Some(ts(150)));
+        assert_eq!(a.latest_file_modified_at, Some(ts(450)));
 
         // Merging Some into None populates timestamps.
         let mut empty = DirMetadata::default();
         empty += b;
         assert_eq!(empty.created_at, Some(ts(100)));
         assert_eq!(empty.modified_at, Some(ts(500)));
+        assert_eq!(empty.oldest_file_modified_at, Some(ts(150)));
+        assert_eq!(empty.latest_file_modified_at, Some(ts(450)));
     }
 
     #[test]
