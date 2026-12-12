@@ -1,9 +1,32 @@
 use std::ops::AddAssign;
 use std::time::SystemTime;
 
+use datasketches::common::SearchCriteria;
+use datasketches::kll::KllSketch;
+
+/// File size percentiles (in bytes) for a directory's recursive contents.
+///
+/// Computed from an internal mergeable KLL sketch (Apache DataSketches).
+/// `p100` is always the exact maximum file size observed; intermediate
+/// percentiles are exact for small directories and tightly approximated for
+/// large ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SizePercentiles {
+    /// Median (50th percentile) file size in bytes.
+    pub p50: u64,
+    /// 75th percentile file size in bytes.
+    pub p75: u64,
+    /// 90th percentile file size in bytes.
+    pub p90: u64,
+    /// 99th percentile file size in bytes.
+    pub p99: u64,
+    /// Maximum (100th percentile, exact) file size in bytes.
+    pub p100: u64,
+}
+
 /// Aggregated metadata of a directory, covering all files under it
 /// recursively.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct DirMetadata {
     /// Total size of all files under the directory, in bytes.
     pub total_size: u64,
@@ -21,7 +44,23 @@ pub struct DirMetadata {
     /// object storage this is the latest modification timestamp among all
     /// objects under the directory.
     pub modified_at: Option<SystemTime>,
+    /// Internal KLL sketch tracking the recursive file size distribution.
+    /// Lazily allocated on the first recorded file so empty directories incur
+    /// no heap allocation.
+    size_sketch: Option<KllSketch<u64>>,
 }
+
+impl PartialEq for DirMetadata {
+    fn eq(&self, other: &Self) -> bool {
+        self.total_size == other.total_size
+            && self.file_count == other.file_count
+            && self.created_at == other.created_at
+            && self.modified_at == other.modified_at
+            && self.size_percentiles() == other.size_percentiles()
+    }
+}
+
+impl Eq for DirMetadata {}
 
 fn merge_opt(
     a: Option<SystemTime>,
@@ -36,14 +75,19 @@ fn merge_opt(
 }
 
 impl DirMetadata {
-    pub(crate) fn add_file(&mut self, size: u64) {
+    /// Records a single file of `size` bytes, updating `total_size`,
+    /// `file_count`, and the internal file size distribution.
+    pub fn add_file(&mut self, size: u64) {
         self.total_size += size;
         self.file_count += 1;
+        self.size_sketch
+            .get_or_insert_with(KllSketch::default)
+            .update(size);
     }
 
     /// Records a single file with optional creation and modification
-    /// timestamps, updating `total_size`, `file_count`, `created_at` (earliest),
-    /// and `modified_at` (latest).
+    /// timestamps, updating `total_size`, `file_count`, the file size
+    /// distribution, `created_at` (earliest), and `modified_at` (latest).
     pub fn add_file_with_times(
         &mut self,
         size: u64,
@@ -54,6 +98,77 @@ impl DirMetadata {
         self.created_at = merge_opt(self.created_at, created_at, Ord::min);
         self.modified_at = merge_opt(self.modified_at, modified_at, Ord::max);
     }
+
+    /// Returns P50, P75, P90, P99, and P100 file sizes (in bytes) across all
+    /// files under this directory, or `None` if no files were recorded.
+    pub fn size_percentiles(&self) -> Option<SizePercentiles> {
+        let sketch = self.size_sketch.as_ref()?;
+        let qs = sketch
+            .quantiles(&[0.50, 0.75, 0.90, 0.99, 1.0], SearchCriteria::Inclusive)
+            .expect("valid quantile ranks")?;
+        Some(SizePercentiles {
+            p50: qs[0],
+            p75: qs[1],
+            p90: qs[2],
+            p99: qs[3],
+            p100: qs[4],
+        })
+    }
+
+    /// Returns the file size (in bytes) at the given normalized `rank` in
+    /// `0.0..=1.0`, or `None` if no files were recorded or `rank` is invalid.
+    pub fn size_quantile(&self, rank: f64) -> Option<u64> {
+        let sketch = self.size_sketch.as_ref()?;
+        sketch
+            .quantile(rank, SearchCriteria::Inclusive)
+            .ok()
+            .flatten()
+    }
+
+    /// Returns the 50th percentile (median) file size in bytes, if any files
+    /// were recorded.
+    pub fn p50(&self) -> Option<u64> {
+        self.size_quantile(0.50)
+    }
+
+    /// Returns the 75th percentile file size in bytes, if any files were
+    /// recorded.
+    pub fn p75(&self) -> Option<u64> {
+        self.size_quantile(0.75)
+    }
+
+    /// Returns the 90th percentile file size in bytes, if any files were
+    /// recorded.
+    pub fn p90(&self) -> Option<u64> {
+        self.size_quantile(0.90)
+    }
+
+    /// Returns the 99th percentile file size in bytes, if any files were
+    /// recorded.
+    pub fn p99(&self) -> Option<u64> {
+        self.size_quantile(0.99)
+    }
+
+    /// Returns the 100th percentile (exact maximum) file size in bytes, if any
+    /// files were recorded.
+    pub fn p100(&self) -> Option<u64> {
+        self.size_sketch.as_ref()?.max_item().copied()
+    }
+}
+
+impl AddAssign<&Self> for DirMetadata {
+    fn add_assign(&mut self, rhs: &Self) {
+        self.total_size += rhs.total_size;
+        self.file_count += rhs.file_count;
+        self.created_at = merge_opt(self.created_at, rhs.created_at, Ord::min);
+        self.modified_at = merge_opt(self.modified_at, rhs.modified_at, Ord::max);
+        if let Some(rhs_sketch) = &rhs.size_sketch {
+            match &mut self.size_sketch {
+                Some(lhs_sketch) => lhs_sketch.merge(rhs_sketch),
+                None => self.size_sketch = Some(rhs_sketch.clone()),
+            }
+        }
+    }
 }
 
 impl AddAssign for DirMetadata {
@@ -62,6 +177,12 @@ impl AddAssign for DirMetadata {
         self.file_count += rhs.file_count;
         self.created_at = merge_opt(self.created_at, rhs.created_at, Ord::min);
         self.modified_at = merge_opt(self.modified_at, rhs.modified_at, Ord::max);
+        if let Some(rhs_sketch) = rhs.size_sketch {
+            match &mut self.size_sketch {
+                Some(lhs_sketch) => lhs_sketch.merge(&rhs_sketch),
+                None => self.size_sketch = Some(rhs_sketch),
+            }
+        }
     }
 }
 
@@ -82,6 +203,7 @@ mod tests {
         assert_eq!(m.file_count, 4);
         assert_eq!(m.created_at, Some(ts(100)));
         assert_eq!(m.modified_at, Some(ts(400)));
+        assert_eq!(m.p100(), Some(10));
     }
 
     #[test]
@@ -91,14 +213,16 @@ mod tests {
             file_count: 1,
             created_at: Some(ts(200)),
             modified_at: Some(ts(300)),
+            size_sketch: None,
         };
         let b = DirMetadata {
             total_size: 20,
             file_count: 2,
             created_at: Some(ts(100)),
             modified_at: Some(ts(500)),
+            size_sketch: None,
         };
-        a += b;
+        a += b.clone();
         assert_eq!(a.total_size, 30);
         assert_eq!(a.file_count, 3);
         assert_eq!(a.created_at, Some(ts(100)));
@@ -114,5 +238,84 @@ mod tests {
         empty += b;
         assert_eq!(empty.created_at, Some(ts(100)));
         assert_eq!(empty.modified_at, Some(ts(500)));
+    }
+
+    #[test]
+    fn empty_metadata_has_no_percentiles() {
+        let m = DirMetadata::default();
+        assert_eq!(m.size_percentiles(), None);
+        assert_eq!(m.p50(), None);
+        assert_eq!(m.p75(), None);
+        assert_eq!(m.p90(), None);
+        assert_eq!(m.p99(), None);
+        assert_eq!(m.p100(), None);
+        assert_eq!(m.size_quantile(0.5), None);
+    }
+
+    #[test]
+    fn exact_percentiles_for_small_dir_and_merge() {
+        let mut a = DirMetadata::default();
+        for s in 1..=50 {
+            a.add_file(s);
+        }
+        let mut b = DirMetadata::default();
+        for s in 51..=100 {
+            b.add_file(s);
+        }
+        a += b;
+
+        let p = a.size_percentiles().unwrap();
+        assert_eq!(
+            p,
+            SizePercentiles {
+                p50: 50,
+                p75: 75,
+                p90: 90,
+                p99: 99,
+                p100: 100,
+            }
+        );
+        assert_eq!(a.p50(), Some(50));
+        assert_eq!(a.p75(), Some(75));
+        assert_eq!(a.p90(), Some(90));
+        assert_eq!(a.p99(), Some(99));
+        assert_eq!(a.p100(), Some(100));
+        assert_eq!(a.size_quantile(-0.1), None);
+        assert_eq!(a.size_quantile(1.1), None);
+        assert_eq!(a.size_quantile(f64::NAN), None);
+    }
+
+    #[test]
+    fn large_stream_approximates_percentiles_and_keeps_exact_p100() {
+        let mut m = DirMetadata::default();
+        for s in 1..=10_000u64 {
+            m.add_file(s);
+        }
+        let p = m.size_percentiles().unwrap();
+        assert!((4_700..=5_300).contains(&p.p50), "p50={}", p.p50);
+        assert!((7_200..=7_800).contains(&p.p75), "p75={}", p.p75);
+        assert!((8_700..=9_300).contains(&p.p90), "p90={}", p.p90);
+        assert!((9_600..=10_000).contains(&p.p99), "p99={}", p.p99);
+        assert_eq!(p.p100, 10_000);
+    }
+
+    #[test]
+    fn merging_multiple_large_sketches_preserves_distribution() {
+        let mut root = DirMetadata::default();
+        for chunk in 0..5u64 {
+            let mut sub = DirMetadata::default();
+            for offset in 1..=2_000u64 {
+                sub.add_file(chunk * 2_000 + offset);
+            }
+            root += sub;
+        }
+
+        assert_eq!(root.file_count, 10_000);
+        let p = root.size_percentiles().unwrap();
+        assert!((4_700..=5_300).contains(&p.p50), "p50={}", p.p50);
+        assert!((7_200..=7_800).contains(&p.p75), "p75={}", p.p75);
+        assert!((8_700..=9_300).contains(&p.p90), "p90={}", p.p90);
+        assert!((9_600..=10_000).contains(&p.p99), "p99={}", p.p99);
+        assert_eq!(p.p100, 10_000);
     }
 }

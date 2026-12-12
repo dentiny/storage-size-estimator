@@ -78,6 +78,25 @@ On the local filesystem (Unix only):
 On object storage, directories are `/`-delimited prefixes and every object is
 counted.
 
+### File size distribution
+
+`DirMetadata` tracks the recursive file size distribution internally using an
+Apache DataSketches KLL sketch and exposes percentile helpers (returning `None`
+for empty directories):
+
+```rust
+if let Some(p) = meta.size_percentiles() {
+    println!(
+        "p50={} p75={} p90={} p99={} p100={}",
+        p.p50, p.p75, p.p90, p.p99, p.p100
+    );
+}
+```
+
+Individual helpers `meta.p50()`, `meta.p75()`, `meta.p90()`, `meta.p99()`,
+`meta.p100()` (always the exact maximum), and `meta.size_quantile(rank)` are
+also available.
+
 ### Timestamps
 
 `DirMetadata` also reports optional `created_at` and `modified_at` timestamps

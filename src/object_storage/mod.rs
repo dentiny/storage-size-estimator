@@ -185,7 +185,7 @@ impl Backend for ObjectStorageBackend {
             }
         }
 
-        on_dir(String::new(), root_meta).await?;
+        on_dir(String::new(), root_meta.clone()).await?;
         Ok(root_meta)
     }
 }

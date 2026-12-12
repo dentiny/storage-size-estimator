@@ -8,12 +8,10 @@ pub(crate) fn ts(secs: u64) -> SystemTime {
 }
 
 pub(crate) fn meta(total_size: u64, file_count: u64) -> DirMetadata {
-    DirMetadata {
-        total_size,
-        file_count,
-        created_at: None,
-        modified_at: None,
-    }
+    let mut m = DirMetadata::default();
+    m.total_size = total_size;
+    m.file_count = file_count;
+    m
 }
 
 pub(crate) fn meta_with_times(
@@ -22,14 +20,34 @@ pub(crate) fn meta_with_times(
     created_at: Option<u64>,
     modified_at: Option<u64>,
 ) -> DirMetadata {
-    DirMetadata {
-        total_size,
-        file_count,
-        created_at: created_at.map(ts),
-        modified_at: modified_at.map(ts),
+    let mut m = meta(total_size, file_count);
+    m.created_at = created_at.map(ts);
+    m.modified_at = modified_at.map(ts);
+    m
+}
+
+pub(crate) fn meta_from_sizes(sizes: &[u64]) -> DirMetadata {
+    let mut m = DirMetadata::default();
+    for &size in sizes {
+        m.add_file(size);
     }
+    m
+}
+
+pub(crate) fn meta_from_sizes_with_times(
+    sizes: &[u64],
+    created_at: Option<u64>,
+    modified_at: Option<u64>,
+) -> DirMetadata {
+    let mut m = meta_from_sizes(sizes);
+    m.created_at = created_at.map(ts);
+    m.modified_at = modified_at.map(ts);
+    m
 }
 
 pub(crate) fn expected(pairs: &[(&str, DirMetadata)]) -> HashMap<String, DirMetadata> {
-    pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+    pairs
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), v.clone()))
+        .collect()
 }

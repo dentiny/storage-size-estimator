@@ -133,9 +133,9 @@ impl WalkState {
         Fut: Future<Output = Result<()>>,
     {
         let node = self.slab.get_mut(dir.target_idx);
-        node.meta += cached;
         node.own_created_at = cached.created_at;
         node.own_modified_at = cached.modified_at;
+        node.meta += cached;
         node.remaining_children -= 1;
         let ready = (node.remaining_children == 0).then_some(dir.target_idx);
 
@@ -155,13 +155,12 @@ impl WalkState {
         loop {
             let node = self.slab.remove(id);
             let raw_meta = node.meta;
-            let mut final_meta = raw_meta;
+            let mut final_meta = raw_meta.clone();
             final_meta.created_at = node.own_created_at.or(final_meta.created_at);
             final_meta.modified_at = node.own_modified_at.or(final_meta.modified_at);
-            on_dir(node.key, final_meta).await?;
-
             match node.parent {
                 Some(p) => {
+                    on_dir(node.key, final_meta).await?;
                     let parent = self.slab.get_mut(p);
                     parent.meta += raw_meta;
                     parent.remaining_children -= 1;
@@ -171,6 +170,7 @@ impl WalkState {
                     id = p;
                 }
                 None => {
+                    on_dir(node.key, final_meta.clone()).await?;
                     self.root_meta = Some(final_meta);
                     break;
                 }

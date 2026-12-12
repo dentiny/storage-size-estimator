@@ -355,3 +355,67 @@ fn scan_stream_is_send() {
         |_, _| std::future::ready(Ok(())),
     ));
 }
+
+#[tokio::test]
+async fn cache_preserves_size_percentiles_when_pruning_subtrees() {
+    use crate::test_utils::meta_from_sizes;
+
+    let entries = HashMap::from([
+        (
+            "/data",
+            Listing {
+                subdirs: vec!["/data/a".to_owned(), "/data/b".to_owned()],
+                files: meta_from_sizes(&[10]),
+                created_at: Some(ts(1)),
+                modified_at: Some(ts(100)),
+            },
+        ),
+        (
+            "/data/a",
+            Listing {
+                subdirs: Vec::new(),
+                files: meta_from_sizes(&[20, 30, 40, 50]),
+                created_at: Some(ts(2)),
+                modified_at: Some(ts(200)),
+            },
+        ),
+        (
+            "/data/b",
+            Listing {
+                subdirs: Vec::new(),
+                files: meta_from_sizes(&[60, 70, 80, 90, 100]),
+                created_at: Some(ts(3)),
+                modified_at: Some(ts(300)),
+            },
+        ),
+    ]);
+
+    let initial = TrackingBackend::new(entries.clone());
+    let first = scan(&initial, "/data", DEFAULT_MAX_CONCURRENT_LISTS)
+        .await
+        .unwrap();
+
+    // Mutate `/data` and `/data/b` while keeping `/data/a` cached.
+    let mut updated_entries = entries;
+    updated_entries.get_mut("/data").unwrap().modified_at = Some(ts(101));
+    let b = updated_entries.get_mut("/data/b").unwrap();
+    b.files = meta_from_sizes(&[60, 70, 80, 90, 200]);
+    b.modified_at = Some(ts(301));
+    let updated = TrackingBackend::new(updated_entries);
+
+    let second = scan_with_cache(&updated, "/data", DEFAULT_MAX_CONCURRENT_LISTS, &first)
+        .await
+        .unwrap();
+    assert_eq!(updated.take_listed(), vec!["/data", "/data/b"]);
+    assert_eq!(second["a"].size_percentiles(), first["a"].size_percentiles());
+    assert_eq!(
+        second[""].size_percentiles(),
+        Some(crate::SizePercentiles {
+            p50: 50,
+            p75: 80,
+            p90: 90,
+            p99: 200,
+            p100: 200,
+        })
+    );
+}
