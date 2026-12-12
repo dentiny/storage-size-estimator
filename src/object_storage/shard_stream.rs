@@ -114,7 +114,7 @@ impl ShardStream {
     fn pop_top(&mut self) {
         if let Some((key, meta)) = self.stack.pop() {
             if let Some((_, parent_meta)) = self.stack.last_mut() {
-                *parent_meta += meta;
+                *parent_meta += &meta;
             }
             self.ready.push_back((key, meta));
         }

@@ -46,7 +46,7 @@ impl<T: DirCache + ?Sized> DirCache for &T {
 
 impl<S: BuildHasher + Sync> DirCache for HashMap<String, DirMetadata, S> {
     fn get(&self, key: &str) -> Option<DirMetadata> {
-        self.get(key).copied()
+        self.get(key).cloned()
     }
 
     fn descendants(&self, prefix: &str) -> Vec<(String, DirMetadata)> {
@@ -60,7 +60,7 @@ impl<S: BuildHasher + Sync> DirCache for HashMap<String, DirMetadata, S> {
                         .is_some_and(|rest| rest.starts_with('/'))
                 }
             })
-            .map(|(k, &v)| (k.clone(), v))
+            .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         // Sort longest paths first so children always precede their parents.
         entries.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));

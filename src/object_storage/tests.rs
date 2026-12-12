@@ -6,7 +6,7 @@ use opendal::services::Memory;
 
 use super::timestamp_layer::TimestampLayer;
 use super::*;
-use crate::test_utils::{expected, meta, meta_with_times};
+use crate::test_utils::{expected, meta_from_sizes, meta_from_sizes_with_times};
 use crate::{DEFAULT_MAX_CONCURRENT_LISTS, scan, scan_stream};
 
 async fn backend(objects: &[(&str, usize)]) -> ObjectStorageBackend {
@@ -32,11 +32,11 @@ async fn nested_objects_roll_up() {
             .await
             .unwrap(),
         expected(&[
-            ("", meta(126, 5)),
-            ("a", meta(120, 2)),
-            ("a/b", meta(100, 1)),
-            ("foo", meta(1, 1)),
-            ("foobar", meta(2, 1)),
+            ("", meta_from_sizes(&[100, 20, 3, 1, 2])),
+            ("a", meta_from_sizes(&[100, 20])),
+            ("a/b", meta_from_sizes(&[100])),
+            ("foo", meta_from_sizes(&[1])),
+            ("foobar", meta_from_sizes(&[2])),
         ])
     );
 }
@@ -49,7 +49,10 @@ async fn sub_prefix_as_root() {
         scan(&b, &root, DEFAULT_MAX_CONCURRENT_LISTS)
             .await
             .unwrap(),
-        expected(&[("", meta(8, 2)), ("t1", meta(7, 1))])
+        expected(&[
+            ("", meta_from_sizes(&[7, 1])),
+            ("t1", meta_from_sizes(&[7]))
+        ])
     );
 }
 
@@ -90,10 +93,22 @@ async fn aggregates_earliest_created_and_latest_modified() {
             .await
             .unwrap(),
         expected(&[
-            ("", meta_with_times(135, 5, Some(10), Some(120))),
-            ("a", meta_with_times(125, 3, Some(10), Some(90))),
-            ("a/b", meta_with_times(120, 2, Some(10), Some(40))),
-            ("other", meta_with_times(7, 1, Some(120), Some(120))),
+            (
+                "",
+                meta_from_sizes_with_times(&[3, 100, 20, 5, 7], Some(10), Some(120))
+            ),
+            (
+                "a",
+                meta_from_sizes_with_times(&[100, 20, 5], Some(10), Some(90))
+            ),
+            (
+                "a/b",
+                meta_from_sizes_with_times(&[100, 20], Some(10), Some(40))
+            ),
+            (
+                "other",
+                meta_from_sizes_with_times(&[7], Some(120), Some(120))
+            ),
         ])
     );
 }
@@ -121,18 +136,18 @@ async fn scan_stream_emits_bottom_up_and_handles_shared_prefix_siblings() {
     .await
     .unwrap();
 
-    assert_eq!(root_meta, meta(31, 7));
+    assert_eq!(root_meta, meta_from_sizes(&[1, 10, 2, 3, 4, 5, 6]));
     assert_eq!(
         seen,
         expected(&[
-            ("", meta(31, 7)),
-            ("a", meta(25, 6)),
-            ("a/b-2", meta(1, 1)),
-            ("a/b", meta(12, 2)),
-            ("a/b/c", meta(10, 1)),
-            ("a/b0", meta(3, 1)),
-            ("a/foo", meta(4, 1)),
-            ("a/foobar", meta(5, 1)),
+            ("", meta_from_sizes(&[1, 10, 2, 3, 4, 5, 6])),
+            ("a", meta_from_sizes(&[1, 10, 2, 3, 4, 5])),
+            ("a/b-2", meta_from_sizes(&[1])),
+            ("a/b", meta_from_sizes(&[10, 2])),
+            ("a/b/c", meta_from_sizes(&[10])),
+            ("a/b0", meta_from_sizes(&[3])),
+            ("a/foo", meta_from_sizes(&[4])),
+            ("a/foobar", meta_from_sizes(&[5])),
         ])
     );
 
@@ -163,7 +178,10 @@ async fn custom_filter_excludes_matching_objects_and_prefixes() {
         scan(&b, b.root(), DEFAULT_MAX_CONCURRENT_LISTS)
             .await
             .unwrap(),
-        expected(&[("", meta(107, 2)), ("a", meta(100, 1))])
+        expected(&[
+            ("", meta_from_sizes(&[100, 7])),
+            ("a", meta_from_sizes(&[100]))
+        ])
     );
 }
 
@@ -181,4 +199,56 @@ async fn scan_stream_stops_early_on_callback_error() {
     .await
     .unwrap_err();
     assert!(matches!(err, Error::Callback(_)));
+}
+
+#[tokio::test]
+async fn size_percentiles_roll_up_across_prefixes() {
+    let b = backend(&[
+        ("top", 10),
+        ("a/f2", 20),
+        ("a/f3", 30),
+        ("a/b/f4", 40),
+        ("a/b/f5", 50),
+        ("a/b/f6", 60),
+        ("a/b/f7", 70),
+        ("a/b/f8", 80),
+        ("a/b/f9", 90),
+        ("a/b/f10", 100),
+    ])
+    .await;
+
+    let dirs = scan(&b, b.root(), DEFAULT_MAX_CONCURRENT_LISTS)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        dirs[""].size_percentiles(),
+        Some(crate::SizePercentiles {
+            p50: 50,
+            p75: 80,
+            p90: 90,
+            p99: 100,
+            p100: 100,
+        })
+    );
+    assert_eq!(
+        dirs["a"].size_percentiles(),
+        Some(crate::SizePercentiles {
+            p50: 60,
+            p75: 80,
+            p90: 100,
+            p99: 100,
+            p100: 100,
+        })
+    );
+    assert_eq!(
+        dirs["a/b"].size_percentiles(),
+        Some(crate::SizePercentiles {
+            p50: 70,
+            p75: 90,
+            p90: 100,
+            p99: 100,
+            p100: 100,
+        })
+    );
 }

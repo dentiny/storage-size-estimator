@@ -2,7 +2,7 @@
 name = "dir-metadata"
 version = "0.3.2"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.86"
 description = "Get metadata (size, file count, timestamps) of directories, either for filesystem or object storage."
 license = "MIT"
 repository = "https://github.com/dentiny/dir-metadata"
@@ -11,6 +11,7 @@ keywords = ["disk-usage", "storage", "filesystem", "s3", "opendal"]
 categories = ["filesystem"]
 
 [dependencies]
+datasketches = { version = "0.7.1", features = ["kll"] }
 futures = "0.3"
 opendal = { version = "0.59.5", features = ["services-s3"] }
 thiserror = "2"

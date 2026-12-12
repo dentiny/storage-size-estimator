@@ -9,14 +9,15 @@ use super::*;
 use crate::test_utils::expected;
 use crate::{DEFAULT_MAX_CONCURRENT_LISTS, DirMetadata, Error, scan, scan_with_cache};
 
-fn dir_meta(path: &Path, total_size: u64, file_count: u64) -> DirMetadata {
+fn dir_meta(path: &Path, sizes: &[u64]) -> DirMetadata {
     let m = fs::metadata(path).unwrap();
-    DirMetadata {
-        total_size,
-        file_count,
-        created_at: m.created().ok(),
-        modified_at: m.modified().ok(),
+    let mut meta = DirMetadata::default();
+    for &size in sizes {
+        meta.add_file(size);
     }
+    meta.created_at = m.created().ok();
+    meta.modified_at = m.modified().ok();
+    meta
 }
 
 fn tree(files: &[(&str, usize)]) -> TempDir {
@@ -63,13 +64,15 @@ async fn nested_files_skipping_hidden_entries_and_symlinks() {
     assert_eq!(
         dirs,
         expected(&[
-            ("", dir_meta(root, 123, 3)),
-            ("a", dir_meta(&root.join("a"), 120, 2)),
-            ("a/b", dir_meta(&root.join("a/b"), 100, 1)),
-            ("empty", dir_meta(&root.join("empty"), 0, 0)),
+            ("", dir_meta(root, &[100, 20, 3])),
+            ("a", dir_meta(&root.join("a"), &[100, 20])),
+            ("a/b", dir_meta(&root.join("a/b"), &[100])),
+            ("empty", dir_meta(&root.join("empty"), &[])),
         ])
     );
     assert!(dirs[""].modified_at.is_some());
+    assert_eq!(dirs[""].p100(), Some(100));
+    assert_eq!(dirs["empty"].size_percentiles(), None);
 }
 
 #[tokio::test]
@@ -78,7 +81,7 @@ async fn hard_links_are_counted_once() {
     let root = tmp.path();
     fs::hard_link(root.join("a/file"), root.join("b/link")).unwrap();
     fs::hard_link(root.join("a/file"), root.join("b/link2")).unwrap();
-    assert_eq!(run(root).await[""], dir_meta(root, 7, 1));
+    assert_eq!(run(root).await[""], dir_meta(root, &[7]));
 }
 
 #[tokio::test]
@@ -115,9 +118,9 @@ async fn scan_with_cache_reuses_unchanged_dirs_and_detects_new_entries() {
     assert_eq!(
         updated,
         expected(&[
-            ("", dir_meta(root, 65, 4)),
-            ("a", dir_meta(&root.join("a"), 10, 1)),
-            ("b", dir_meta(&root.join("b"), 50, 2)),
+            ("", dir_meta(root, &[10, 20, 5, 30])),
+            ("a", dir_meta(&root.join("a"), &[10])),
+            ("b", dir_meta(&root.join("b"), &[20, 30])),
         ])
     );
 }
@@ -144,9 +147,9 @@ async fn custom_filter_can_include_hidden_and_exclude_specific_paths() {
     assert_eq!(
         dirs,
         expected(&[
-            ("", dir_meta(&root, 37, 3)),
-            (".hidden", dir_meta(&root.join(".hidden"), 12, 1)),
-            ("a", dir_meta(&root.join("a"), 25, 2)),
+            ("", dir_meta(&root, &[12, 20, 5])),
+            (".hidden", dir_meta(&root.join(".hidden"), &[12])),
+            ("a", dir_meta(&root.join("a"), &[20, 5])),
         ])
     );
 }
@@ -163,4 +166,44 @@ async fn missing_root_is_an_error() {
     .await
     .unwrap_err();
     assert!(matches!(err, Error::Io { path, .. } if path == missing));
+}
+
+#[tokio::test]
+async fn size_percentiles_roll_up_across_nested_dirs() {
+    let tmp = tree(&[
+        ("f1", 10),
+        ("a/f2", 20),
+        ("a/f3", 30),
+        ("a/b/f4", 40),
+        ("a/b/f5", 50),
+        ("a/b/f6", 60),
+        ("a/b/f7", 70),
+        ("a/b/f8", 80),
+        ("a/b/f9", 90),
+        ("a/b/f10", 100),
+        ("empty/", 0),
+    ]);
+    let dirs = run(tmp.path()).await;
+
+    assert_eq!(
+        dirs[""].size_percentiles(),
+        Some(crate::SizePercentiles {
+            p50: 50,
+            p75: 80,
+            p90: 90,
+            p99: 100,
+            p100: 100,
+        })
+    );
+    assert_eq!(
+        dirs["a/b"].size_percentiles(),
+        Some(crate::SizePercentiles {
+            p50: 70,
+            p75: 90,
+            p90: 100,
+            p99: 100,
+            p100: 100,
+        })
+    );
+    assert_eq!(dirs["empty"].size_percentiles(), None);
 }
