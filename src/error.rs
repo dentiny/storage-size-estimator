@@ -41,8 +41,8 @@ pub enum Error {
 }
 
 impl Error {
-    /// Wraps an arbitrary error returned from an
-    /// [`estimate_stream`](crate::estimate_stream) callback.
+    /// Wraps an arbitrary error returned from a
+    /// [`scan_stream`](crate::scan_stream) callback.
     pub fn callback(err: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
         Self::Callback(err.into())
     }

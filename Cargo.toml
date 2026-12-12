@@ -1,11 +1,11 @@
 [package]
-name = "storage-size-estimator"
+name = "dir-metadata"
 version = "0.3.2"
 edition = "2024"
 rust-version = "1.85"
-description = "Get the size of directories, either for filesystem or object storage."
+description = "Get metadata (size, file count, timestamps) of directories, either for filesystem or object storage."
 license = "MIT"
-repository = "https://github.com/dentiny/storage-size-estimator"
+repository = "https://github.com/dentiny/dir-metadata"
 readme = "README.md"
 keywords = ["disk-usage", "storage", "filesystem", "s3", "opendal"]
 categories = ["filesystem"]

@@ -7,7 +7,7 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::test_utils::expected;
-use crate::{DEFAULT_MAX_CONCURRENT_LISTS, DirMetadata, Error, estimate, estimate_with_cache};
+use crate::{DEFAULT_MAX_CONCURRENT_LISTS, DirMetadata, Error, scan, scan_with_cache};
 
 fn dir_meta(path: &Path, total_size: u64, file_count: u64) -> DirMetadata {
     let m = fs::metadata(path).unwrap();
@@ -34,7 +34,7 @@ fn tree(files: &[(&str, usize)]) -> TempDir {
 }
 
 async fn run(root: &Path) -> HashMap<String, DirMetadata> {
-    estimate(
+    scan(
         &LocalBackend::new(),
         root.to_str().unwrap(),
         DEFAULT_MAX_CONCURRENT_LISTS,
@@ -82,13 +82,13 @@ async fn hard_links_are_counted_once() {
 }
 
 #[tokio::test]
-async fn estimate_with_cache_reuses_unchanged_dirs_and_detects_new_entries() {
+async fn scan_with_cache_reuses_unchanged_dirs_and_detects_new_entries() {
     let tmp = tree(&[("a/x.txt", 10), ("b/y.txt", 20)]);
     let root = tmp.path();
 
     let first = run(root).await;
     // Second run with no changes reuses the cached root directly.
-    let cached = estimate_with_cache(
+    let cached = scan_with_cache(
         &LocalBackend::new(),
         root.to_str().unwrap(),
         DEFAULT_MAX_CONCURRENT_LISTS,
@@ -104,7 +104,7 @@ async fn estimate_with_cache_reuses_unchanged_dirs_and_detects_new_entries() {
     fs::write(root.join("top.txt"), vec![0u8; 5]).unwrap();
     fs::write(root.join("b/z.txt"), vec![0u8; 30]).unwrap();
 
-    let updated = estimate_with_cache(
+    let updated = scan_with_cache(
         &LocalBackend::new(),
         root.to_str().unwrap(),
         DEFAULT_MAX_CONCURRENT_LISTS,
@@ -134,7 +134,7 @@ async fn custom_filter_can_include_hidden_and_exclude_specific_paths() {
     let excluded = root.join("internal.duckdb").to_str().unwrap().to_owned();
     let backend = LocalBackend::new().with_filter(move |path| path != excluded);
 
-    let dirs = estimate(
+    let dirs = scan(
         &backend,
         root.to_str().unwrap(),
         DEFAULT_MAX_CONCURRENT_LISTS,
@@ -155,7 +155,7 @@ async fn custom_filter_can_include_hidden_and_exclude_specific_paths() {
 async fn missing_root_is_an_error() {
     let tmp = TempDir::new().unwrap();
     let missing = tmp.path().join("missing");
-    let err = estimate(
+    let err = scan(
         &LocalBackend::new(),
         missing.to_str().unwrap(),
         DEFAULT_MAX_CONCURRENT_LISTS,

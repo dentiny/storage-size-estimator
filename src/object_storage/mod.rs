@@ -67,7 +67,7 @@ impl ObjectStorageBackend {
     }
 
     /// URL of the operator's root, e.g. `s3://bucket`. Directories passed to
-    /// [`estimate`](fn@crate::estimate) must be this or under it.
+    /// [`scan`](fn@crate::scan) must be this or under it.
     pub fn root(&self) -> &str {
         &self.root
     }
@@ -120,12 +120,12 @@ impl Backend for ObjectStorageBackend {
         Ok(listing)
     }
 
-    /// Two-phase streaming estimator for object storage:
+    /// Two-phase streaming scanner for object storage:
     /// 1. Shallow non-recursive listing of `root` to discover top-level shards.
     /// 2. Concurrent `recursive(true)` `ListObjectsV2` streams across shards,
     ///    emitting completed directories bottom-up using an O(depth) prefix
     ///    stack per active shard.
-    async fn estimate_tree_stream<F, Fut>(
+    async fn scan_tree_stream<F, Fut>(
         &self,
         root: &str,
         max_concurrent_lists: usize,
