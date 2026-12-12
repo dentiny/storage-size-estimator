@@ -40,7 +40,7 @@ impl fmt::Debug for LocalBackend {
 impl LocalBackend {
     /// Creates a backend. Hard links are deduplicated across all
     /// directories listed by the same backend, so use a fresh one per
-    /// estimate.
+    /// scan.
     pub fn new() -> Self {
         Self::default()
     }

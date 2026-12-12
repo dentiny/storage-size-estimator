@@ -32,7 +32,7 @@ async fn nested_dirs_roll_up_to_all_ancestors() {
         ("/data/empty", listing(&[], meta(0, 0))),
     ]));
     assert_eq!(
-        estimate(&backend, "/data", DEFAULT_MAX_CONCURRENT_LISTS)
+        scan(&backend, "/data", DEFAULT_MAX_CONCURRENT_LISTS)
             .await
             .unwrap(),
         expected(&[
@@ -78,16 +78,16 @@ async fn lists_at_most_max_concurrent_dirs_at_once() {
             subdirs: 10,
             ..Default::default()
         };
-        let dirs = estimate(&backend, "/", limit).await.unwrap();
+        let dirs = scan(&backend, "/", limit).await.unwrap();
         assert_eq!(dirs[""], meta(11, 11));
         assert_eq!(backend.peak_in_flight.load(Ordering::SeqCst), want);
     }
 }
 
 #[test]
-fn estimate_is_send() {
+fn scan_is_send() {
     fn assert_send(_: impl Send) {}
-    assert_send(estimate(&CountingBackend::default(), "/", 1));
+    assert_send(scan(&CountingBackend::default(), "/", 1));
 }
 
 #[tokio::test]
@@ -112,7 +112,7 @@ async fn timestamps_roll_up_from_descendants() {
     ]));
 
     assert_eq!(
-        estimate(&backend, "/data", DEFAULT_MAX_CONCURRENT_LISTS)
+        scan(&backend, "/data", DEFAULT_MAX_CONCURRENT_LISTS)
             .await
             .unwrap(),
         expected(&[
@@ -157,7 +157,7 @@ async fn own_dir_timestamps_take_precedence_over_descendants() {
     ]));
 
     assert_eq!(
-        estimate(&backend, "/data", DEFAULT_MAX_CONCURRENT_LISTS)
+        scan(&backend, "/data", DEFAULT_MAX_CONCURRENT_LISTS)
             .await
             .unwrap(),
         expected(&[
@@ -241,7 +241,7 @@ async fn cache_prunes_unchanged_subtrees_and_rescans_changed_ones() {
     ]);
     let initial = TrackingBackend::new(entries.clone());
 
-    let first = estimate(&initial, "/data", DEFAULT_MAX_CONCURRENT_LISTS)
+    let first = scan(&initial, "/data", DEFAULT_MAX_CONCURRENT_LISTS)
         .await
         .unwrap();
     assert_eq!(
@@ -250,7 +250,7 @@ async fn cache_prunes_unchanged_subtrees_and_rescans_changed_ones() {
     );
 
     // Unchanged tree: root hits cache immediately, zero list_dir calls.
-    let cached_all = estimate_with_cache(&initial, "/data", DEFAULT_MAX_CONCURRENT_LISTS, &first)
+    let cached_all = scan_with_cache(&initial, "/data", DEFAULT_MAX_CONCURRENT_LISTS, &first)
         .await
         .unwrap();
     assert_eq!(cached_all, first);
@@ -264,7 +264,7 @@ async fn cache_prunes_unchanged_subtrees_and_rescans_changed_ones() {
     c.modified_at = Some(ts(401));
     let updated = TrackingBackend::new(updated_entries);
 
-    let second = estimate_with_cache(&updated, "/data", DEFAULT_MAX_CONCURRENT_LISTS, &first)
+    let second = scan_with_cache(&updated, "/data", DEFAULT_MAX_CONCURRENT_LISTS, &first)
         .await
         .unwrap();
     // Only `/data` and `/data/c` were listed; `/data/a` and `/data/a/b` were pruned.
@@ -281,7 +281,7 @@ async fn cache_prunes_unchanged_subtrees_and_rescans_changed_ones() {
 }
 
 #[tokio::test]
-async fn estimate_stream_emits_bottom_up_and_returns_root_meta() {
+async fn scan_stream_emits_bottom_up_and_returns_root_meta() {
     let backend = FakeBackend(HashMap::from([
         ("/data", listing(&["/data/a", "/data/empty"], meta(1, 2))),
         ("/data/a", listing(&["/data/a/b", "/data/a/c"], meta(3, 1))),
@@ -292,7 +292,7 @@ async fn estimate_stream_emits_bottom_up_and_returns_root_meta() {
 
     let mut order = Vec::new();
     let mut seen = HashMap::new();
-    let root_meta = estimate_stream(&backend, "/data", 1, None, |key, m| {
+    let root_meta = scan_stream(&backend, "/data", 1, None, |key, m| {
         order.push(key.clone());
         seen.insert(key, m);
         std::future::ready(Ok(()))
@@ -320,7 +320,7 @@ async fn estimate_stream_emits_bottom_up_and_returns_root_meta() {
 }
 
 #[tokio::test]
-async fn estimate_stream_stops_early_on_callback_error() {
+async fn scan_stream_stops_early_on_callback_error() {
     let backend = TrackingBackend::new(HashMap::from([
         ("/data", listing(&["/data/a", "/data/b"], meta(1, 1))),
         ("/data/a", listing(&[], meta(2, 1))),
@@ -328,7 +328,7 @@ async fn estimate_stream_stops_early_on_callback_error() {
         ("/data/b/c", listing(&[], meta(4, 1))),
     ]));
 
-    let err = estimate_stream(&backend, "/data", 1, None, |key, _| {
+    let err = scan_stream(&backend, "/data", 1, None, |key, _| {
         let res = if key == "a" {
             Err(crate::Error::callback("stop"))
         } else {
@@ -345,9 +345,9 @@ async fn estimate_stream_stops_early_on_callback_error() {
 }
 
 #[test]
-fn estimate_stream_is_send() {
+fn scan_stream_is_send() {
     fn assert_send(_: impl Send) {}
-    assert_send(estimate_stream(
+    assert_send(scan_stream(
         &CountingBackend::default(),
         "/",
         1,

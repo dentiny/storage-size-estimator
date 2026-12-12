@@ -7,7 +7,7 @@ use opendal::services::Memory;
 use super::timestamp_layer::TimestampLayer;
 use super::*;
 use crate::test_utils::{expected, meta, meta_with_times};
-use crate::{DEFAULT_MAX_CONCURRENT_LISTS, estimate, estimate_stream};
+use crate::{DEFAULT_MAX_CONCURRENT_LISTS, scan, scan_stream};
 
 async fn backend(objects: &[(&str, usize)]) -> ObjectStorageBackend {
     let op = Operator::new(Memory::default()).unwrap();
@@ -28,7 +28,7 @@ async fn nested_objects_roll_up() {
     ])
     .await;
     assert_eq!(
-        estimate(&b, b.root(), DEFAULT_MAX_CONCURRENT_LISTS)
+        scan(&b, b.root(), DEFAULT_MAX_CONCURRENT_LISTS)
             .await
             .unwrap(),
         expected(&[
@@ -46,7 +46,7 @@ async fn sub_prefix_as_root() {
     let b = backend(&[("warehouse/t1/f", 7), ("warehouse/f", 1), ("other/f", 1000)]).await;
     let root = format!("{}/warehouse/", b.root());
     assert_eq!(
-        estimate(&b, &root, DEFAULT_MAX_CONCURRENT_LISTS)
+        scan(&b, &root, DEFAULT_MAX_CONCURRENT_LISTS)
             .await
             .unwrap(),
         expected(&[("", meta(8, 2)), ("t1", meta(7, 1))])
@@ -57,7 +57,7 @@ async fn sub_prefix_as_root() {
 async fn path_outside_root_is_an_error() {
     let b = backend(&[]).await;
     let outside = format!("{}2/a", b.root());
-    let err = estimate(&b, &outside, DEFAULT_MAX_CONCURRENT_LISTS)
+    let err = scan(&b, &outside, DEFAULT_MAX_CONCURRENT_LISTS)
         .await
         .unwrap_err();
     assert!(matches!(err, Error::PathOutsideRoot { path, .. } if path == outside));
@@ -86,7 +86,7 @@ async fn aggregates_earliest_created_and_latest_modified() {
     let b = ObjectStorageBackend::new(op);
 
     assert_eq!(
-        estimate(&b, b.root(), DEFAULT_MAX_CONCURRENT_LISTS)
+        scan(&b, b.root(), DEFAULT_MAX_CONCURRENT_LISTS)
             .await
             .unwrap(),
         expected(&[
@@ -99,7 +99,7 @@ async fn aggregates_earliest_created_and_latest_modified() {
 }
 
 #[tokio::test]
-async fn estimate_stream_emits_bottom_up_and_handles_shared_prefix_siblings() {
+async fn scan_stream_emits_bottom_up_and_handles_shared_prefix_siblings() {
     let b = backend(&[
         ("a/b-2/f", 1),
         ("a/b/c/f", 10),
@@ -113,7 +113,7 @@ async fn estimate_stream_emits_bottom_up_and_handles_shared_prefix_siblings() {
 
     let mut order = Vec::new();
     let mut seen = HashMap::new();
-    let root_meta = estimate_stream(&b, b.root(), 2, None, |key, m| {
+    let root_meta = scan_stream(&b, b.root(), 2, None, |key, m| {
         order.push(key.clone());
         seen.insert(key, m);
         std::future::ready(Ok(()))
@@ -160,7 +160,7 @@ async fn custom_filter_excludes_matching_objects_and_prefixes() {
     .with_filter(|url| !url.ends_with(".tmp") && !url.ends_with("/skip_dir"));
 
     assert_eq!(
-        estimate(&b, b.root(), DEFAULT_MAX_CONCURRENT_LISTS)
+        scan(&b, b.root(), DEFAULT_MAX_CONCURRENT_LISTS)
             .await
             .unwrap(),
         expected(&[("", meta(107, 2)), ("a", meta(100, 1))])
@@ -168,9 +168,9 @@ async fn custom_filter_excludes_matching_objects_and_prefixes() {
 }
 
 #[tokio::test]
-async fn estimate_stream_stops_early_on_callback_error() {
+async fn scan_stream_stops_early_on_callback_error() {
     let b = backend(&[("a/b/f", 10), ("c/f", 20)]).await;
-    let err = estimate_stream(&b, b.root(), 1, None, |key, _| {
+    let err = scan_stream(&b, b.root(), 1, None, |key, _| {
         let res = if key == "a/b" {
             Err(Error::callback("stop"))
         } else {

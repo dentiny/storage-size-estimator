@@ -1,7 +1,7 @@
-# storage-size-estimator
+# dir-metadata
 
-[![crates.io](https://img.shields.io/crates/v/storage-size-estimator.svg)](https://crates.io/crates/storage-size-estimator)
-[![docs.rs](https://img.shields.io/docsrs/storage-size-estimator)](https://docs.rs/storage-size-estimator)
+[![crates.io](https://img.shields.io/crates/v/dir-metadata.svg)](https://crates.io/crates/dir-metadata)
+[![docs.rs](https://img.shields.io/docsrs/dir-metadata)](https://docs.rs/dir-metadata)
 
 Recursively lists a directory, on the local filesystem or on object storage,
 and reports the total size, file count, and timestamps of every directory under
@@ -11,15 +11,15 @@ it.
 
 ```toml
 [dependencies]
-storage-size-estimator = "0.3"
+dir-metadata = "0.3"
 ```
 
 ### Local filesystem
 
 ```rust
-use storage_size_estimator::{DEFAULT_MAX_CONCURRENT_LISTS, LocalBackend, estimate};
+use dir_metadata::{DEFAULT_MAX_CONCURRENT_LISTS, LocalBackend, scan};
 
-let dirs = estimate(&LocalBackend::new(), "/data", DEFAULT_MAX_CONCURRENT_LISTS).await?;
+let dirs = scan(&LocalBackend::new(), "/data", DEFAULT_MAX_CONCURRENT_LISTS).await?;
 for (dir, meta) in &dirs {
     println!("{dir:?}: {} bytes in {} files", meta.total_size, meta.file_count);
 }
@@ -34,18 +34,18 @@ config files.
 
 ```rust
 use opendal::{Operator, services::S3};
-use storage_size_estimator::{ObjectStorageBackend, estimate};
+use dir_metadata::{ObjectStorageBackend, scan};
 
 let operator = Operator::new(S3::default().bucket("my-bucket").region("us-east-1"))?;
 let backend = ObjectStorageBackend::new(operator);
 // `backend.root()` is `s3://my-bucket`.
 let root = format!("{}/warehouse", backend.root());
-let dirs = estimate(&backend, &root, 16).await?;
+let dirs = scan(&backend, &root, 16).await?;
 ```
 
 ## Output
 
-`estimate` returns a `HashMap<String, DirMetadata>` with an entry for every
+`scan` returns a `HashMap<String, DirMetadata>` with an entry for every
 directory, including the root. Keys are `/`-separated paths relative to the
 root, with `""` for the root itself. Sizes and counts are recursive.
 
@@ -73,7 +73,7 @@ On the local filesystem (Unix only):
 - Symlinks are skipped and never followed. So are special files such as
   sockets and FIFOs.
 - A file with several hard links is counted once. Deduplication spans
-  everything listed by one `LocalBackend`, so use a fresh one per estimate.
+  everything listed by one `LocalBackend`, so use a fresh one per scan.
 
 On object storage, directories are `/`-delimited prefixes and every object is
 counted.
@@ -99,17 +99,17 @@ throttles requests, e.g. S3 rate limits.
 ## Incremental caching (`mtime` pruning)
 
 For local filesystems / NFS where directory `mtime` changes whenever direct
-entries are added or removed, pass a previous estimate (or any custom
+entries are added or removed, pass a previous scan (or any custom
 `DirCache` implementation, e.g. backed by DuckDB/SQLite) to
-`estimate_with_cache` to skip unchanged subtrees:
+`scan_with_cache` to skip unchanged subtrees:
 
 ```rust
-use storage_size_estimator::{
-    DEFAULT_MAX_CONCURRENT_LISTS, LocalBackend, estimate, estimate_with_cache,
+use dir_metadata::{
+    DEFAULT_MAX_CONCURRENT_LISTS, LocalBackend, scan, scan_with_cache,
 };
 
-let prev = estimate(&LocalBackend::new(), "/data", DEFAULT_MAX_CONCURRENT_LISTS).await?;
-let next = estimate_with_cache(
+let prev = scan(&LocalBackend::new(), "/data", DEFAULT_MAX_CONCURRENT_LISTS).await?;
+let next = scan_with_cache(
     &LocalBackend::new(),
     "/data",
     DEFAULT_MAX_CONCURRENT_LISTS,
@@ -125,14 +125,14 @@ workload.
 ## Streaming results
 
 For very large directory trees where holding the entire `HashMap` in memory is
-undesirable, use `estimate_stream` to receive each directory's `DirMetadata`
+undesirable, use `scan_stream` to receive each directory's `DirMetadata`
 bottom-up as soon as its subtree completes (freeing completed nodes
 immediately):
 
 ```rust
-use storage_size_estimator::{DEFAULT_MAX_CONCURRENT_LISTS, LocalBackend, estimate_stream};
+use dir_metadata::{DEFAULT_MAX_CONCURRENT_LISTS, LocalBackend, scan_stream};
 
-let root_meta = estimate_stream(
+let root_meta = scan_stream(
     &LocalBackend::new(),
     "/data",
     DEFAULT_MAX_CONCURRENT_LISTS,
@@ -147,7 +147,7 @@ let root_meta = estimate_stream(
 ## Other storages
 
 Implement the `Backend` trait, which lists one directory at a time, and pass
-it to `estimate`.
+it to `scan`.
 
 ## License
 

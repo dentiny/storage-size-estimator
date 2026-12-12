@@ -3,11 +3,11 @@ use std::hash::BuildHasher;
 
 use crate::DirMetadata;
 
-/// Cache of previously estimated directory metadata used for
+/// Cache of previously scanned directory metadata used for
 /// `modified_at`-based incremental subtree pruning.
 ///
 /// When a directory's current `modified_at` matches the cached entry's
-/// `modified_at`, [`estimate_with_cache`](crate::estimate_with_cache) skips
+/// `modified_at`, [`scan_with_cache`](crate::scan_with_cache) skips
 /// listing that directory and its entire subtree, reusing the cached metadata
 /// instead.
 ///
@@ -19,7 +19,7 @@ use crate::DirMetadata;
 /// example, append-only or immutable dataset/checkpoint trees).
 pub trait DirCache: Sync {
     /// Returns the previously cached metadata for `key` (a `/`-separated path
-    /// relative to the estimate root, or `""` for the root itself).
+    /// relative to the scan root, or `""` for the root itself).
     fn get(&self, key: &str) -> Option<DirMetadata>;
 
     /// Returns cached descendant entries strictly under `prefix` (or all
@@ -28,7 +28,7 @@ pub trait DirCache: Sync {
     /// Called when `prefix` hits the cache so that the returned map or stream
     /// still includes its cached descendants. Implementations should return
     /// entries in bottom-up order (children before parents) to preserve
-    /// [`estimate_stream`](crate::estimate_stream)'s ordering guarantee.
+    /// [`scan_stream`](crate::scan_stream)'s ordering guarantee.
     fn descendants(&self, _prefix: &str) -> Vec<(String, DirMetadata)> {
         Vec::new()
     }

@@ -11,7 +11,7 @@ mod tests;
 
 use slab::WalkState;
 
-/// A reasonable `max_concurrent_lists` for [`estimate`](fn@estimate).
+/// A reasonable `max_concurrent_lists` for [`scan`](fn@scan).
 pub const DEFAULT_MAX_CONCURRENT_LISTS: usize = 64;
 
 /// Recursively lists `root` and returns the metadata of every directory under
@@ -21,28 +21,26 @@ pub const DEFAULT_MAX_CONCURRENT_LISTS: usize = 64;
 /// Sibling directories are listed concurrently, with at most
 /// `max_concurrent_lists` [`Backend::list_dir`] calls in flight at once; `0`
 /// is treated as `1`.
-pub async fn estimate(
+pub async fn scan(
     backend: &impl Backend,
     root: &str,
     max_concurrent_lists: usize,
 ) -> Result<HashMap<String, DirMetadata>> {
-    backend
-        .estimate_tree(root, max_concurrent_lists.max(1))
-        .await
+    backend.scan_tree(root, max_concurrent_lists.max(1)).await
 }
 
-/// Like [`estimate`], but uses `cache` to skip listing directories whose
+/// Like [`scan`], but uses `cache` to skip listing directories whose
 /// current `modified_at` matches the cached entry.
 ///
 /// See [`DirCache`] for details and POSIX `mtime` caveats.
-pub async fn estimate_with_cache(
+pub async fn scan_with_cache(
     backend: &impl Backend,
     root: &str,
     max_concurrent_lists: usize,
     cache: &impl DirCache,
 ) -> Result<HashMap<String, DirMetadata>> {
     backend
-        .estimate_tree_with_cache(root, max_concurrent_lists.max(1), Some(cache))
+        .scan_tree_with_cache(root, max_concurrent_lists.max(1), Some(cache))
         .await
 }
 
@@ -54,7 +52,7 @@ pub async fn estimate_with_cache(
 /// `on_dir` returns an error (e.g. via [`Error::callback`](crate::Error::callback)),
 /// traversal stops early and that error is returned. Returns the root
 /// directory's final [`DirMetadata`].
-pub async fn estimate_stream<B, F, Fut>(
+pub async fn scan_stream<B, F, Fut>(
     backend: &B,
     root: &str,
     max_concurrent_lists: usize,
@@ -67,7 +65,7 @@ where
     Fut: Future<Output = Result<()>> + Send,
 {
     backend
-        .estimate_tree_stream(root, max_concurrent_lists.max(1), cache, on_dir)
+        .scan_tree_stream(root, max_concurrent_lists.max(1), cache, on_dir)
         .await
 }
 

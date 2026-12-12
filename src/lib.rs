@@ -1,19 +1,19 @@
 pub mod backend;
 pub mod cache;
 pub mod error;
-pub mod estimate;
 #[cfg(unix)]
 pub mod local;
 pub mod metadata;
 pub mod object_storage;
+pub mod scan;
 #[cfg(test)]
 mod test_utils;
 
 pub use backend::{Backend, Listing};
 pub use cache::DirCache;
 pub use error::{Error, Result};
-pub use estimate::{DEFAULT_MAX_CONCURRENT_LISTS, estimate, estimate_stream, estimate_with_cache};
 #[cfg(unix)]
 pub use local::LocalBackend;
 pub use metadata::DirMetadata;
 pub use object_storage::ObjectStorageBackend;
+pub use scan::{DEFAULT_MAX_CONCURRENT_LISTS, scan, scan_stream, scan_with_cache};
