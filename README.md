@@ -99,15 +99,18 @@ also available.
 
 ### Timestamps
 
-`DirMetadata` also reports optional `created_at` and `modified_at` timestamps
+`DirMetadata` also reports optional directory-level and file-level timestamps
 (`Option<SystemTime>`):
 
 - **Local filesystem**: `created_at` and `modified_at` come from the directory's
   own filesystem metadata (`created()` is `None` if unsupported by the
-  filesystem).
-- **Object storage**: `created_at` is the earliest `last_modified` timestamp
-  among all objects under the prefix, and `modified_at` is the latest (`None`
-  if the prefix has no objects or the service does not report timestamps).
+  filesystem). `oldest_file_modified_at` and `latest_file_modified_at` report
+  the earliest and latest modification timestamps among all files recursively
+  under the directory (`None` if empty).
+- **Object storage**: `created_at` / `oldest_file_modified_at` are the earliest
+  `last_modified` timestamp among all objects under the prefix, and
+  `modified_at` / `latest_file_modified_at` are the latest (`None` if the prefix
+  has no objects or the service does not report timestamps).
 
 ## Concurrency
 

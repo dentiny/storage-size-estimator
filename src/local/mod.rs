@@ -88,19 +88,22 @@ fn list_dir_sync(
             listing.subdirs.push(path_to_string(path)?);
         } else if file_type.is_file() {
             let meta = entry.metadata().map_err(io_error(&path))?;
+            let modified_at = meta.modified().ok();
             if meta.nlink() > 1 {
-                hardlinked.push(((meta.dev(), meta.ino()), meta.len()));
+                hardlinked.push(((meta.dev(), meta.ino()), meta.len(), modified_at));
             } else {
-                listing.files.add_file(meta.len());
+                listing
+                    .files
+                    .add_file_with_times(meta.len(), None, modified_at);
             }
         }
     }
 
     if !hardlinked.is_empty() {
         let mut seen = seen_files.lock().unwrap();
-        for (id, len) in hardlinked {
+        for (id, len, modified_at) in hardlinked {
             if seen.insert(id) {
-                listing.files.add_file(len);
+                listing.files.add_file_with_times(len, None, modified_at);
             }
         }
     }
